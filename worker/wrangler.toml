@@ -1,0 +1,16 @@
+name = "img2url"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+compatibility_flags = ["nodejs_compat"]
+
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "img2url"
+
+# Optional:
+# [vars]
+# PUBLIC_BASE = "https://img.example.com"   # link prefix, default: this Worker's origin
+# MAX_BYTES = "20971520"                    # per image
+# CACHE_SECONDS = "86400"
+
+# Secret (not in this file):  npx wrangler secret put UPLOAD_TOKEN
