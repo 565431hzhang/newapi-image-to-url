@@ -10,7 +10,7 @@ export const meta = {
     en: "Shows a preview of each question and answer in the usage log and keeps the full conversation in Cloudflare D1",
     zh: "在使用日志里显示每次提问和回答的预览，完整对话存到 Cloudflare D1，可在网页里查看",
   },
-  version: "1.0.0",
+  version: "1.0.1",
   author: { name: "565431hzhang" },
   configSchema: {
     type: "object",
@@ -34,13 +34,14 @@ export const meta = {
       keepDays: {
         type: "integer",
         title: { en: "Keep for", zh: "保留天数" },
-        description: { en: "Records older than this are deleted", zh: "超过这个天数的记录自动删除" },
-        enum: [7, 14, 21, 28],
+        description: { en: "Records older than this are deleted; with no limit only the size cap applies. Takes effect with the next request", zh: "超过这个天数的记录自动删除；选「不限」时只按最大占用清理。下一次请求时生效" },
+        enum: [7, 14, 21, 28, 0],
         enumTitles: [
           { en: "7 days", zh: "7 天" },
           { en: "14 days", zh: "14 天" },
           { en: "21 days", zh: "21 天" },
           { en: "28 days", zh: "28 天" },
+          { en: "No limit", zh: "不限" },
         ],
         default: 14,
       },
@@ -197,7 +198,7 @@ export function report(ctx, record) {
     };
     if (i === 0) {
       headers["X-Meta"] = encodeURIComponent(JSON.stringify(meta));
-      headers["X-Keep-Days"] = String(config.keepDays || 14);
+      headers["X-Keep-Days"] = String(config.keepDays === 0 ? 0 : config.keepDays || 14);
       headers["X-Max-MB"] = String(config.maxSize || 1024);
     }
     utils.fetch({ url: base, method: "POST", headers: headers, body: payload.slice(i * CHUNK, (i + 1) * CHUNK) });

@@ -1,7 +1,7 @@
 // convlog: stores New API conversation records sent by the conversation-log
 // plugin in D1, spread over the DB0..DBn bindings, and serves a viewer.
 const SHARD_LIMIT = 470 * 1024 * 1024; // free D1: 500 MB per database
-const DAY_OPTS = [7, 14, 21, 28];
+const DAY_OPTS = [0, 7, 14, 21, 28];
 const MB_OPTS = [256, 512, 1024, 2048];
 const SCHEMA = [
   "CREATE TABLE IF NOT EXISTS rec (id TEXT NOT NULL, part INTEGER NOT NULL, parts INTEGER NOT NULL, ts INTEGER NOT NULL, token TEXT, model TEXT, meta TEXT, body TEXT, size INTEGER NOT NULL, PRIMARY KEY (id, part))",
@@ -94,8 +94,10 @@ async function rotate(env, list, idx) {
 async function cleanup(env) {
   const list = shards(env);
   const [days, mb] = (await getKV(env, "conf", "14/1024")).split("/").map(Number);
-  const cutoff = Date.now() - days * 86400000;
-  for (const db of list) await db.prepare("DELETE FROM rec WHERE ts < ?").bind(cutoff).run();
+  if (days > 0) {
+    const cutoff = Date.now() - days * 86400000;
+    for (const db of list) await db.prepare("DELETE FROM rec WHERE ts < ?").bind(cutoff).run();
+  }
   // Size cap: drop the oldest records until the total fits.
   const cap = Math.min(mb * 1024 * 1024, list.length * SHARD_LIMIT);
   const sums = await Promise.all(list.map((db) => db.prepare("SELECT COALESCE(SUM(size),0) AS s FROM rec").first()));
@@ -228,7 +230,8 @@ async function apiList(url, env) {
   const items = res.flatMap((r) => r.results).sort((a, b) => b.ts - a.ts).slice(0, 100)
     .map((r) => { let meta = {}; try { meta = JSON.parse(r.meta); } catch (e) {} return { id: r.id, ts: r.ts, token: r.token, model: r.model, meta: meta }; });
   const conf = await getKV(env, "conf", "14/1024");
-  return json({ items, stat: "保留 " + conf.replace("/", " 天 / ") + " MB · " + list.length + " 个库" });
+  const [d, mb] = conf.split("/");
+  return json({ items, stat: "保留 " + (d === "0" ? "不限天数" : d + " 天") + " / " + (mb >= 1024 ? mb / 1024 + " GB" : mb + " MB") + " · " + list.length + " 个库（设置在下一次请求时同步）" });
 }
 
 async function apiRec(id, env) {
