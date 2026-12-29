@@ -197,8 +197,9 @@ a{color:#7aa7ff}.bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;marg
 .ring{display:flex;align-items:center;gap:8px;margin-left:auto}.ring svg{width:40px;height:40px}
 .turns{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}.turn{padding:4px 8px;border:1px solid var(--line);border-radius:8px;font-size:13px;cursor:pointer}.turn.on{border-color:var(--acc);background:#18224a}
 #zoom{position:fixed;inset:0;background:#000d;display:none;align-items:center;justify-content:center;z-index:9}#zoom img{max-width:96vw;max-height:96vh}
+.pager{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:8px 0}.pager button[disabled]{opacity:.4}
 </style>
-<header><b>对话记录</b><input id=q placeholder="令牌/模型/内容/记录号" size=16><input id=d type=date><button id=go>查询</button><button id=exl title="导出当前列表">导出列表</button>
+<header><b>对话记录</b><input id=q placeholder="令牌/模型/内容/记录号" size=16><input id=d type=date><button id=go>查询</button><button id=exl title="导出本页对话">导出本页</button>
 <div class=ring id=ring title=""><svg viewBox="0 0 36 36"><circle cx=18 cy=18 r=15.9 fill=none stroke="#232a45" stroke-width=4 /><circle id=arc cx=18 cy=18 r=15.9 fill=none stroke="#4f8cff" stroke-width=4 stroke-dasharray="0 100" transform="rotate(-90 18 18)" stroke-linecap=round /></svg><div><div id=pct style="font-weight:600">-</div><div class=dim id=cap></div></div></div></header>
 <main id=m></main><div id=zoom onclick="this.style.display='none'"><img></div>
 <script>
@@ -212,14 +213,21 @@ async function stats(){try{const s=await (await api('/api/stats')).json();const 
  $('#arc').setAttribute('stroke-dasharray',p.toFixed(1)+' '+(100-p).toFixed(1));$('#arc').setAttribute('stroke',p>90?'#ff6b6b':p>70?'#f5a524':'#4f8cff');
  $('#pct').textContent=p.toFixed(p<10?1:0)+'%';$('#cap').textContent=fmtB(s.used)+' / '+fmtB(s.cap)+' · '+(s.days?s.days+' 天':'不限天数');
  $('#ring').title=s.records+' 条记录（对话 '+fmtB(s.rec)+'，图片 '+fmtB(s.img)+'）· '+s.shards+' 个库 · 上次清理 '+s.last}catch(e){}}
-let LIST=[];
+let LIST=[],PAGE=1,SIZE=+(localStorage.cvSize||20);
+function pager(j){const d=document.createElement('div');d.className='pager';
+  d.innerHTML='<button data-p=1 '+(j.page<=1?'disabled':'')+'>«</button><button data-p='+(j.page-1)+' '+(j.page<=1?'disabled':'')+'>‹ 上一页</button><span>第 <input type=number min=1 max='+j.pages+' value='+j.page+' style="width:3.5em"> / '+j.pages+' 页</span><button data-p='+(j.page+1)+' '+(j.page>=j.pages?'disabled':'')+'>下一页 ›</button><button data-p='+j.pages+' '+(j.page>=j.pages?'disabled':'')+'>»</button><select>'+[10,20,30,40,50].map(n=>'<option value='+n+(n==SIZE?' selected':'')+'>每页 '+n+'</option>').join('')+'</select>';
+  d.querySelectorAll('button').forEach(b=>b.onclick=()=>{PAGE=+b.dataset.p;list()});
+  d.querySelector('input').onchange=e=>{PAGE=Math.min(j.pages,Math.max(1,+e.target.value||1));list()};
+  d.querySelector('select').onchange=e=>{SIZE=+e.target.value;localStorage.cvSize=SIZE;PAGE=1;list()};return d}
 async function list(){
-  const p=new URLSearchParams();if($('#q').value)p.set('q',$('#q').value);if($('#d').value)p.set('date',$('#d').value);
-  m.innerHTML='<p class=dim>加载中…</p>';const j=await (await api('/api/list?'+p)).json();LIST=j.convs;
-  m.innerHTML=LIST.length?'<p class=dim>'+LIST.length+' 个对话（最多显示 100 个）· 设置在下一次请求时同步</p>':'<p class=dim>没有记录</p>';
+  const p=new URLSearchParams();if($('#q').value)p.set('q',$('#q').value);if($('#d').value)p.set('date',$('#d').value);p.set('page',PAGE);p.set('size',SIZE);
+  m.innerHTML='<p class=dim>加载中…</p>';const j=await (await api('/api/list?'+p)).json();LIST=j.convs;PAGE=j.page;
+  m.innerHTML=j.total?'<p class=dim>共 '+j.total+' 个对话 · 设置在下一次请求时同步</p>':'<p class=dim>没有记录</p>';
+  if(j.total)m.appendChild(pager(j));
   for(const c of LIST){const e=document.createElement('div');e.className='row';
     e.innerHTML='<div><b>'+esc(c.title||'(无文字)')+'</b></div><div class=dim>'+esc(c.model)+' · '+esc(c.token)+' · '+c.turns+' 轮'+(c.errors?' · <span class=err>'+c.errors+' 失败</span>':'')+' · '+c.tokens.toLocaleString()+' tok · $'+c.usd.toFixed(4)+'</div><div class=dim>'+fmtTs(c.first)+(c.turns>1?' → '+fmtTs(c.ts):'')+(c.turns>1&&c.lastQ&&c.lastQ!==c.title?' · 最后：'+esc(c.lastQ):'')+'</div>';
     e.onclick=()=>{location.hash='c/'+c.conv};m.appendChild(e)}
+  if(j.pages>1)m.appendChild(pager(j));
 }
 // ---- rendering one record ----
 let MEDIA={};
@@ -320,40 +328,55 @@ function bind(){
   $('#unfold')&&($('#unfold').onclick=()=>document.querySelectorAll('details.msg').forEach(d=>d.open=true));
   scrollTo(0,0);
 }
-$('#exl').onclick=async()=>{if(!LIST.length)return alert('列表为空');if(!confirm('导出当前列表 '+LIST.length+' 个对话（每个对话的最后一轮包含完整历史）？'))return;
+$('#exl').onclick=async()=>{if(!LIST.length)return alert('列表为空');if(!confirm('导出本页 '+LIST.length+' 个对话（每个对话的最后一轮包含完整历史）？'))return;
   const all=[];$('#exl').disabled=true;for(let i=0;i<LIST.length;i++){$('#exl').textContent='导出中 '+(i+1)+'/'+LIST.length;all.push(await getRec(LIST[i].last))}
-  $('#exl').disabled=false;$('#exl').textContent='导出列表';download('对话记录-'+new Date().toISOString().slice(0,10)+'.json',JSON.stringify(all,null,1))};
+  $('#exl').disabled=false;$('#exl').textContent='导出本页';download('对话记录-'+new Date().toISOString().slice(0,10)+'.json',JSON.stringify(all,null,1))};
 function route(){const h=location.hash.slice(1);if(h.startsWith('c/')){const [_,c,id]=h.split('/');showConv(c,id)}else if(/^\\d{8}-\\d{6}-/.test(h)){showConv(h)}else list()}
-$('#go').onclick=()=>{if(location.hash)location.hash='';else list()};onhashchange=route;route();stats();
+$('#go').onclick=()=>{PAGE=1;if(location.hash)location.hash='';else list()};onhashchange=route;route();stats();
 </script>
 `;
 
 async function apiList(url, env) {
   const q = (url.searchParams.get("q") || "").trim();
   const date = url.searchParams.get("date");
+  let size = parseInt(url.searchParams.get("size") || "20", 10);
+  if (![10, 20, 30, 40, 50].includes(size)) size = 20;
+  let page = Math.max(1, parseInt(url.searchParams.get("page") || "1", 10) || 1);
   let from = 0, to = Date.now() + 86400000;
   if (date && /^\d{4}-\d{2}-\d{2}$/.test(date)) { from = Date.parse(date + "T00:00:00+08:00"); to = from + 86400000; }
   const list = shards(env);
-  const sql = "SELECT id, ts, token, model, meta, conv FROM rec WHERE part=0 AND ts>=? AND ts<?" + (q ? " AND (token LIKE ? OR model LIKE ? OR id LIKE ? OR meta LIKE ?)" : "") + " ORDER BY ts DESC LIMIT 400";
+  const where = "part=0 AND ts>=? AND ts<?" + (q ? " AND (token LIKE ? OR model LIKE ? OR id LIKE ? OR meta LIKE ?)" : "");
   const args = q ? [from, to, "%" + q + "%", "%" + q + "%", "%" + q + "%", "%" + q + "%"] : [from, to];
-  const res = await Promise.all(list.map((db) => db.prepare(sql).bind(...args).all().catch(() => ({ results: [] }))));
-  const rows = res.flatMap((r) => r.results).sort((a, b) => b.ts - a.ts);
+  // step 1: conversation keys only (cheap, no JSON parsing)
+  const kres = await Promise.all(list.map((db) => db.prepare("SELECT COALESCE(conv, id) AS k, MAX(ts) AS ts FROM rec WHERE " + where + " GROUP BY k").bind(...args).all().catch(() => ({ results: [] }))));
+  const km = new Map();
+  for (const r of kres.flatMap((x) => x.results)) if (!km.has(r.k) || km.get(r.k) < r.ts) km.set(r.k, r.ts);
+  const keys = Array.from(km.entries()).sort((a, b) => b[1] - a[1]).map((e) => e[0]);
+  const total = keys.length, pages = Math.max(1, Math.ceil(total / size));
+  if (page > pages) page = pages;
+  const pk = keys.slice((page - 1) * size, page * size);
   const convs = new Map();
-  for (const r of rows) {
-    let m = {};
-    try { m = JSON.parse(r.meta); } catch (e) {}
-    const key = r.conv || r.id;
-    let c = convs.get(key);
-    if (!c) { c = { conv: key, last: r.id, ts: r.ts, first: r.ts, token: r.token, model: r.model, title: m.title || m.last || "", lastQ: m.last || "", turns: 0, usd: 0, tokens: 0, errors: 0 }; convs.set(key, c); }
-    c.turns++;
-    c.first = r.ts;
-    c.usd += (m.cost && Number(m.cost.usd)) || 0;
-    c.tokens += ((m.usage && m.usage.promptTokens) || 0) + ((m.usage && m.usage.completionTokens) || 0);
-    if (m.status && m.status !== 200) c.errors++;
-    if (!c.title && m.title) c.title = m.title;
+  for (const k of pk) convs.set(k, null);
+  if (pk.length) {
+    const sql = "SELECT id, ts, token, model, meta, conv FROM rec WHERE " + where + " AND COALESCE(conv, id) IN (" + pk.map(() => "?").join(",") + ") ORDER BY ts DESC";
+    const res = await Promise.all(list.map((db) => db.prepare(sql).bind(...args, ...pk).all().catch(() => ({ results: [] }))));
+    const rows = res.flatMap((r) => r.results).sort((a, b) => b.ts - a.ts);
+    for (const r of rows) {
+      let m = {};
+      try { m = JSON.parse(r.meta); } catch (e) {}
+      const key = r.conv || r.id;
+      let c = convs.get(key);
+      if (!c) { c = { conv: key, last: r.id, ts: r.ts, first: r.ts, token: r.token, model: r.model, title: m.title || m.last || "", lastQ: m.last || "", turns: 0, usd: 0, tokens: 0, errors: 0 }; convs.set(key, c); }
+      c.turns++;
+      c.first = r.ts;
+      c.usd += (m.cost && Number(m.cost.usd)) || 0;
+      c.tokens += ((m.usage && m.usage.promptTokens) || 0) + ((m.usage && m.usage.completionTokens) || 0);
+      if (m.status && m.status !== 200) c.errors++;
+      if (!c.title && m.title) c.title = m.title;
+    }
   }
   const conf = await getKV(env, "conf", "14/1024");
-  return json({ convs: Array.from(convs.values()).slice(0, 100), conf: conf });
+  return json({ convs: Array.from(convs.values()).filter(Boolean), total: total, page: page, pages: pages, size: size, conf: conf });
 }
 
 async function apiConv(conv, env) {
