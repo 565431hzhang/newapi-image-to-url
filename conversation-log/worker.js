@@ -186,10 +186,8 @@ input,select,button{font:inherit;padding:6px 10px;border-radius:8px;border:1px s
 main{padding:12px 14px;max-width:1000px;margin:auto}
 .row{padding:10px 12px;border:1px solid var(--line);border-radius:10px;margin:8px 0;cursor:pointer}.row:hover{background:var(--card)}
 .dim{color:var(--dim);font-size:13px}.err{color:#ff6b6b}
-details.msg{border-left:3px solid #445;margin:10px 0;padding:2px 10px;background:#0f1428;border-radius:0 8px 8px 0}
-details.msg>summary{cursor:pointer;color:var(--dim);font-size:12px;text-transform:uppercase;padding:4px 0;list-style:none}
-details.msg>summary::before{content:"▸ ";}details.msg[open]>summary::before{content:"▾ ";}
-.body{white-space:pre-wrap;word-break:break-word;padding-bottom:6px}
+.msg{border-left:3px solid #445;padding:6px 10px;margin:10px 0;white-space:pre-wrap;word-break:break-word}
+.role{font-size:12px;color:var(--dim);text-transform:uppercase;cursor:pointer;user-select:none;-webkit-user-select:none}.tg{font-size:10px;margin-left:5px;display:inline-block;transition:transform .15s}.msg.fold>.role .tg{transform:rotate(-90deg)}.msg.fold>.body{display:none}
 .user{border-color:#4f8cff}.assistant,.model{border-color:#3ecf8e}.system,.developer{border-color:#f5a524}.tool,.function_call_output{border-color:#b07cff}.reasoning,.thinking{border-color:#6b7280}.function_call{border-color:#e879f9}
 img.pic{max-width:100%;max-height:420px;border-radius:6px;display:block;margin:6px 0;cursor:zoom-in}
 pre{white-space:pre-wrap;word-break:break-word;background:var(--card);padding:8px;border-radius:8px;font-size:12px;margin:4px 0}
@@ -240,14 +238,14 @@ function partHTML(p){
   if(typeof p.text==='string'&&(!t||/text/.test(t)))return esc(p.text);
   const src=(typeof p.image_url==='string'?p.image_url:p.image_url?.url)||(p.source?.type==='base64'?(String(p.source.data).startsWith('[media:')?p.source.data:'data:'+p.source.media_type+';base64,'+p.source.data):p.source?.url)||(p.inlineData?(String(p.inlineData.data).startsWith('[media:')?p.inlineData.data:'data:'+p.inlineData.mimeType+';base64,'+p.inlineData.data):null)||p.fileData?.fileUri;
   if(src&&(t===undefined||/image/.test(t)||p.inlineData||p.fileData))return imgTag(src);
-  if(t==='tool_result'||t==='function_call_output')return block('tool result',contentHTML(p.content??p.output),'tool',false);
-  if(t==='tool_use')return block('tool call · '+(p.name||''),'<pre>'+esc(JSON.stringify(p.input,null,1))+'</pre>','function_call',false);
-  if(t==='thinking'&&p.thinking)return block('thinking',esc(p.thinking),'thinking',false);
+  if(t==='tool_result'||t==='function_call_output')return block('tool result',contentHTML(p.content??p.output),'tool',true);
+  if(t==='tool_use')return block('tool call · '+(p.name||''),'<pre>'+esc(JSON.stringify(p.input,null,1))+'</pre>','function_call',true);
+  if(t==='thinking'&&p.thinking)return block('thinking',esc(p.thinking),'thinking',true);
   return '<pre>'+esc(JSON.stringify(p,null,1))+'</pre>';
 }
 function contentHTML(c){if(c==null)return '';if(typeof c==='string')return esc(c);if(Array.isArray(c))return c.map(partHTML).join('\\n');return partHTML(c)}
-function block(title,inner,cls,open){return '<details class="msg '+esc(cls)+'"'+(open?' open':'')+'><summary>'+esc(title)+'</summary><div class=body>'+inner+'</div></details>'}
-function msg(role,c,extra){const open=!/system|developer|tool|function|reasoning/.test(role);return block(role,contentHTML(c)+(extra?'<pre>'+esc(extra)+'</pre>':''),role,open)}
+function block(title,inner,cls,open){return '<div class="msg '+esc(cls)+(open?'':' fold')+'"><div class=role>'+esc(title)+'<span class=tg>▾</span></div><div class=body>'+inner+'</div></div>'}
+function msg(role,c,extra){const open=true;return block(role,contentHTML(c)+(extra?'<pre>'+esc(extra)+'</pre>':''),role,open)}
 function requestHTML(b){
   if(!b)return '<p class=dim>请求体不是 JSON</p>';let h='';
   if(b.system)h+=msg('system',b.system);if(b.instructions)h+=msg('system',b.instructions);
@@ -255,9 +253,9 @@ function requestHTML(b){
   for(const x of b.messages||[])h+=msg(x.role,x.content,x.tool_calls?JSON.stringify(x.tool_calls,null,1):'');
   if(typeof b.input==='string')h+=msg('user',b.input);
   else for(const x of (Array.isArray(b.input)?b.input:[])){
-    if(x.type==='function_call')h+=block('tool call · '+x.name,'<pre>'+esc(x.arguments)+'</pre>','function_call',false);
-    else if(x.type==='function_call_output')h+=block('tool result',contentHTML(x.output),'tool',false);
-    else if(x.type==='reasoning')h+=block('reasoning',esc((x.summary||[]).map(s=>s.text).join('\\n')||JSON.stringify(x)),'reasoning',false);
+    if(x.type==='function_call')h+=block('tool call · '+x.name,'<pre>'+esc(x.arguments)+'</pre>','function_call',true);
+    else if(x.type==='function_call_output')h+=block('tool result',contentHTML(x.output),'tool',true);
+    else if(x.type==='reasoning')h+=block('reasoning',esc((x.summary||[]).map(s=>s.text).join('\\n')||JSON.stringify(x)),'reasoning',true);
     else h+=msg(x.role||x.type||'item',x.content??x.text??x);
   }
   for(const x of b.contents||[])h+=msg(x.role||'user',x.parts);
@@ -312,9 +310,9 @@ async function showConv(conv,pick){
   if(rec.error)h+='<pre class=err>'+esc(JSON.stringify(rec.error,null,1))+'</pre>';
   h+='<h4>请求</h4>'+requestHTML(rec.request);
   const r=replyOf(rec.response);h+='<h4>回复</h4>';
-  if(r.think)h+=block('思考过程',esc(r.think),'reasoning',false);
+  if(r.think)h+=block('思考过程',esc(r.think),'reasoning',true);
   h+=block('assistant',esc(r.text),'assistant',true);
-  if(r.tools.length)h+=block('tool calls / 事件','<pre>'+esc(JSON.stringify(r.tools,null,1))+'</pre>','function_call',false);
+  if(r.tools.length)h+=block('tool calls / 事件','<pre>'+esc(JSON.stringify(r.tools,null,1))+'</pre>','function_call',true);
   h+=block('原始 JSON','<pre>'+esc(JSON.stringify(rec,null,1).slice(0,300000))+'</pre>','system',false);
   m.innerHTML=h;bind();loadImages();
 }
@@ -324,15 +322,15 @@ function bind(){
   $('#exj')&&($('#exj').onclick=()=>download(name+'.json',JSON.stringify(CUR.rec,null,1)));
   $('#exm')&&($('#exm').onclick=()=>download(name+'.md',toMarkdown(CUR.rec),'text/markdown'));
   $('#exc')&&($('#exc').onclick=async()=>{const all=[];for(const t of CUR.turns)all.push(await getRec(t.id));download(name+'-对话.json',JSON.stringify(all,null,1))});
-  $('#fold')&&($('#fold').onclick=()=>document.querySelectorAll('details.msg').forEach(d=>d.open=false));
-  $('#unfold')&&($('#unfold').onclick=()=>document.querySelectorAll('details.msg').forEach(d=>d.open=true));
+  $('#fold')&&($('#fold').onclick=()=>document.querySelectorAll('.msg').forEach(d=>d.classList.add('fold')));
+  $('#unfold')&&($('#unfold').onclick=()=>document.querySelectorAll('.msg').forEach(d=>d.classList.remove('fold')));
   scrollTo(0,0);
 }
 $('#exl').onclick=async()=>{if(!LIST.length)return alert('列表为空');if(!confirm('导出本页 '+LIST.length+' 个对话（每个对话的最后一轮包含完整历史）？'))return;
   const all=[];$('#exl').disabled=true;for(let i=0;i<LIST.length;i++){$('#exl').textContent='导出中 '+(i+1)+'/'+LIST.length;all.push(await getRec(LIST[i].last))}
   $('#exl').disabled=false;$('#exl').textContent='导出本页';download('对话记录-'+new Date().toISOString().slice(0,10)+'.json',JSON.stringify(all,null,1))};
 function route(){const h=location.hash.slice(1);if(h.startsWith('c/')){const [_,c,id]=h.split('/');showConv(c,id)}else if(/^\\d{8}-\\d{6}-/.test(h)){showConv(h)}else list()}
-$('#go').onclick=()=>{PAGE=1;if(location.hash)location.hash='';else list()};onhashchange=route;route();stats();
+$('#go').onclick=()=>{PAGE=1;if(location.hash)location.hash='';else list()};document.addEventListener('click',e=>{const r=e.target.closest('.msg>.role');if(r)r.parentElement.classList.toggle('fold')});onhashchange=route;route();stats();
 </script>
 `;
 
