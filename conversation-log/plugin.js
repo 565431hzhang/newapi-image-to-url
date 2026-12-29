@@ -10,7 +10,7 @@ export const meta = {
     en: "Shows a preview of each question and answer in the usage log and keeps the full conversation in Cloudflare D1",
     zh: "在使用日志里显示每次提问和回答的预览，完整对话存到 Cloudflare D1，可在网页里查看",
   },
-  version: "1.0.1",
+  version: "1.1.0",
   author: { name: "565431hzhang" },
   configSchema: {
     type: "object",
@@ -60,6 +60,15 @@ export const meta = {
           { en: "2 GB", zh: "2 GB" },
         ],
         default: 1024,
+      },
+      saveImages: {
+        type: "boolean",
+        title: { en: "Save images", zh: "保存图片" },
+        description: {
+          en: "Uploads the images of the newest user turn (up to 4, each up to 1.4 MB) while the request is sent, so the viewer can show them. Adds one upload per new image",
+          zh: "发送请求时上传本轮新发的图片（最多 4 张，每张不超过 1.4MB），查看页才能显示。每张新图多一次上传",
+        },
+        default: true,
       },
       preview: {
         type: "boolean",
@@ -126,6 +135,44 @@ function lastUserText(body) {
   return "";
 }
 
+function isReply(item) {
+  return !!item && (item.role === "assistant" || item.role === "model" || item.type === "function_call" || item.type === "reasoning" || item.type === "custom_tool_call" || item.type === "mcp_call");
+}
+
+// A conversation is a chain: a request continues an earlier one when its
+// history (system and developer prompts left out, since clients put the time
+// in them) starts with that request's whole history. hall hashes the whole
+// history; prev lists the hashes of the prefixes that end where a reply
+// begins, newest first, which is where an earlier request could have ended.
+function historyHashes(body, tokenId) {
+  let list = null;
+  if (body && typeof body === "object") {
+    for (const key of ["messages", "input", "contents"]) if (Array.isArray(body[key])) { list = body[key]; break; }
+  }
+  if (!list) return { hall: "", prev: [] };
+  const items = list.filter((item) => !(item && (item.role === "system" || item.role === "developer")));
+  let h = String(utils.sha256("t" + tokenId));
+  const prev = [];
+  for (let i = 0; i < items.length; i++) {
+    if (i > 0 && isReply(items[i]) && !isReply(items[i - 1])) prev.push(h.slice(0, 24));
+    h = String(utils.sha256(h + String(utils.sha256(JSON.stringify(items[i])))));
+  }
+  return { hall: h.slice(0, 24), prev: prev.reverse().slice(0, 8) };
+}
+
+// The first thing the user said: the same in every turn of a conversation,
+// so it names the conversation even when the client changes its cache key.
+function firstUser(body) {
+  if (!body || typeof body !== "object") return null;
+  for (const key of ["messages", "input", "contents"]) {
+    const list = body[key];
+    if (!Array.isArray(list)) continue;
+    for (const item of list) if (item && item.role === "user") return item;
+  }
+  if (typeof body.input === "string") return { content: body.input };
+  return null;
+}
+
 function oneLine(text, max) {
   const flat = String(text).replace(/\s+/g, " ").trim();
   return flat.length > max ? flat.slice(0, max - 1) + "…" : flat;
@@ -140,8 +187,51 @@ export function validateConfig(config) {
   if (!config.endpoint) throw new Error("Worker address is required");
 }
 
+const IMAGE_MAX = 1400000;
+const IMAGE_FETCHES = 4;
+
+// The index of the last assistant turn in the body's conversation list, so
+// only images after it, which earlier records do not hold yet, go up.
+function newTurnStart(body) {
+  for (const key of ["messages", "input", "contents"]) {
+    const list = body && body[key];
+    if (!Array.isArray(list)) continue;
+    for (let i = list.length - 1; i >= 0; i--) {
+      const item = list[i];
+      if (item && (item.role === "assistant" || item.role === "model" || item.type === "function_call" || item.type === "reasoning")) return { key: key, index: i };
+    }
+    return { key: key, index: -1 };
+  }
+  return { key: "", index: -1 };
+}
+
+// The host streams each "[media:N]" string of a fetch body as that file's
+// data URL, so the gateway never copies the image in JavaScript.
+function uploadImages(ctx, body) {
+  const start = newTurnStart(body);
+  let sent = 0;
+  for (const file of utils.attachments()) {
+    if (sent >= IMAGE_FETCHES) break;
+    if (file.kind !== "image" || !file.ref || !file.size || file.size > IMAGE_MAX) continue;
+    const seg = file.path.split("/");
+    if (start.key && (seg[1] !== start.key || Number(seg[2]) <= start.index)) continue;
+    sent++;
+    try {
+      utils.fetch({
+        url: String(ctx.config.endpoint).replace(/\/+$/, "") + "/img",
+        method: "POST",
+        headers: { Authorization: "Bearer " + ctx.config.token, "Content-Type": "application/json" },
+        body: JSON.stringify({ k: "b" + file.size, d: file.ref }),
+      });
+    } catch (e) {}
+  }
+}
+
 export function ingress(ctx, req) {
   const id = newId(utils.unixNow() * 1000);
+  if (ctx.config.saveImages !== false && req.form !== true) {
+    try { uploadImages(ctx, req.body); } catch (e) {}
+  }
   if (ctx.config.preview === false) return { action: "continue", notice: { zh: "记录 " + id, en: "记录 " + id } };
   const head = "记录 " + id + "｜问：";
   return { action: "continue", notice: notice(head + oneLine(lastUserText(req.body), NOTICE_MAX - head.length)) };
@@ -167,8 +257,15 @@ export function report(ctx, record) {
   const config = ctx.config;
   const found = JSON.stringify(record.requestPlugins || []).match(ID_RE);
   const id = found ? found[1] : newId(record.startedAt || utils.unixNow() * 1000);
+  const body = record.request ? record.request.body : null;
+  const first = firstUser(body);
+  const hashes = historyHashes(body, record.token ? record.token.id : "");
   const meta = {
     id: id,
+    hall: hashes.hall,
+    prev: hashes.prev,
+    title: oneLine(textOf(first && (first.content !== undefined ? first.content : first.parts)), 80),
+    last: oneLine(lastUserText(body), 80),
     requestId: record.requestId,
     model: ctx.model,
     upstreamModel: ctx.upstreamModel,
@@ -184,7 +281,8 @@ export function report(ctx, record) {
     cost: record.cost,
     status: record.response ? record.response.status : record.error ? record.error.status : 0,
   };
-  const payload = JSON.stringify({ meta: meta, request: record.request ? record.request.body : null, response: record.response, error: record.error, task: record.task });
+  const media = record.request && record.request.media ? record.request.media.map((m) => ({ index: m.index, path: m.path, mime: m.mimeType, k: "b" + m.bytes })) : [];
+  const payload = JSON.stringify({ meta: meta, request: body, media: media, response: record.response, error: record.error, task: record.task });
   const parts = Math.min(MAX_PARTS, Math.ceil(payload.length / CHUNK) || 1);
   const base = String(config.endpoint).replace(/\/+$/, "") + "/ingest";
   for (let i = 0; i < parts; i++) {

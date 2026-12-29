@@ -7,6 +7,14 @@ const SCHEMA = [
   "CREATE TABLE IF NOT EXISTS rec (id TEXT NOT NULL, part INTEGER NOT NULL, parts INTEGER NOT NULL, ts INTEGER NOT NULL, token TEXT, model TEXT, meta TEXT, body TEXT, size INTEGER NOT NULL, PRIMARY KEY (id, part))",
   "CREATE INDEX IF NOT EXISTS rec_ts ON rec (ts)",
   "CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)",
+  "CREATE TABLE IF NOT EXISTS img (k TEXT PRIMARY KEY, ts INTEGER NOT NULL, data TEXT NOT NULL, size INTEGER NOT NULL)",
+  "CREATE INDEX IF NOT EXISTS img_ts ON img (ts)",
+];
+const MIGRATE = [
+  "ALTER TABLE rec ADD COLUMN conv TEXT",
+  "ALTER TABLE rec ADD COLUMN hall TEXT",
+  "CREATE INDEX IF NOT EXISTS rec_hall ON rec (hall)",
+  "CREATE INDEX IF NOT EXISTS rec_conv ON rec (conv, ts)",
 ];
 
 function shards(env) {
@@ -17,6 +25,7 @@ function shards(env) {
 
 async function ensure(db) {
   await db.batch(SCHEMA.map((s) => db.prepare(s)));
+  for (const s of MIGRATE) { try { await db.prepare(s).run(); } catch (e) {} }
 }
 
 async function getKV(env, k, d) {
@@ -54,7 +63,7 @@ async function ingest(req, env) {
   const parts = parseInt(req.headers.get("X-Parts") || "1", 10);
   if (!/^\d{8}-\d{6}-[0-9a-f]{8,32}$/.test(id) || !(part >= 0 && part < 8) || !(parts >= 1 && parts <= 8)) return json({ error: "bad id" }, 400);
   const body = await req.text();
-  let meta = null, ts = Date.now(), token = "", model = "";
+  let meta = null, ts = Date.now(), token = "", model = "", conv = null, hall = null;
   if (part === 0) {
     try {
       meta = decodeURIComponent(req.headers.get("X-Meta") || "{}");
@@ -62,7 +71,9 @@ async function ingest(req, env) {
       ts = Number(m.startedAt) || ts;
       token = (m.token && m.token.name) || "";
       model = m.model || "";
-    } catch (e) { meta = "{}"; }
+      hall = m.hall || null;
+      conv = await findConv(env, Array.isArray(m.prev) ? m.prev.slice(0, 8) : [], hall) || id;
+    } catch (e) { meta = meta || "{}"; conv = id; }
     const days = parseInt(req.headers.get("X-Keep-Days") || "14", 10);
     const mb = parseInt(req.headers.get("X-Max-MB") || "1024", 10);
     if (DAY_OPTS.includes(days) && MB_OPTS.includes(mb)) {
@@ -76,18 +87,62 @@ async function ingest(req, env) {
   const list = shards(env);
   let idx = Math.min(parseInt(await getKV(env, "cur", "0"), 10) || 0, list.length - 1);
   const db = list[idx];
-  const r = await db.prepare("INSERT OR REPLACE INTO rec (id,part,parts,ts,token,model,meta,body,size) VALUES (?,?,?,?,?,?,?,?,?)")
-    .bind(id, part, parts, ts, token, model, meta, body, new TextEncoder().encode(body).length + (meta ? meta.length : 0)).run();
+  const r = await db.prepare("INSERT OR REPLACE INTO rec (id,part,parts,ts,token,model,meta,body,size,conv,hall) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
+    .bind(id, part, parts, ts, token, model, meta, body, new TextEncoder().encode(body).length + (meta ? meta.length : 0), conv, hall).run();
   const sizeAfter = r.meta && r.meta.size_after;
   if (sizeAfter && sizeAfter > SHARD_LIMIT && list.length > 1) await rotate(env, list, idx);
   return json({ ok: true, shard: idx });
+}
+
+// The conversation of the newest earlier record whose whole history is a
+// prefix of this one (prev), or that had this exact history (a retry).
+async function findConv(env, prev, hall) {
+  const keys = prev.filter((x) => typeof x === "string" && /^[0-9a-f]{8,64}$/.test(x));
+  if (hall && /^[0-9a-f]{8,64}$/.test(hall)) keys.push(hall);
+  if (!keys.length) return null;
+  const sql = "SELECT conv, ts FROM rec WHERE part=0 AND hall IN (" + keys.map(() => "?").join(",") + ") AND conv IS NOT NULL ORDER BY ts DESC LIMIT 1";
+  const res = await Promise.all(shards(env).map((db) => db.prepare(sql).bind(...keys).first().catch(() => null)));
+  let best = null;
+  for (const r of res) if (r && (!best || r.ts > best.ts)) best = r;
+  return best ? best.conv : null;
+}
+
+async function putImage(req, env) {
+  const auth = req.headers.get("Authorization") || "";
+  if (!eq(auth, "Bearer " + env.INGEST_TOKEN)) return json({ error: "unauthorized" }, 401);
+  const text = await req.text();
+  const km = text.match(/"k"\s*:\s*"(b\d{1,9})"/);
+  const i = text.indexOf('"d":"data:');
+  if (!km || i < 0) return json({ error: "bad image" }, 400);
+  const data = text.slice(i + 5, text.indexOf('"', i + 5));
+  if (!/^data:image\/[a-z0-9.+-]+;base64,/.test(data) || data.length > 1950000) return json({ error: "bad image" }, 400);
+  const list = shards(env);
+  const idx = Math.min(parseInt(await getKV(env, "cur", "0"), 10) || 0, list.length - 1);
+  await list[idx].prepare("INSERT OR REPLACE INTO img (k,ts,data,size) VALUES (?,?,?,?)").bind(km[1], Date.now(), data, data.length).run();
+  return json({ ok: true });
+}
+
+async function getImage(k, env) {
+  if (!/^b\d{1,9}$/.test(k)) return new Response("bad", { status: 400 });
+  const res = await Promise.all(shards(env).map((db) => db.prepare("SELECT data, ts FROM img WHERE k=?").bind(k).first().catch(() => null)));
+  let best = null;
+  for (const r of res) if (r && (!best || r.ts > best.ts)) best = r;
+  if (!best) return new Response("not found", { status: 404 });
+  // The browser turns the data URL into the picture; the Worker does no decoding.
+  return new Response(best.data, { headers: { "Content-Type": "text/plain", "Cache-Control": "private, max-age=86400" } });
+}
+
+async function totals(env) {
+  const list = shards(env);
+  const res = await Promise.all(list.map((db) => db.prepare("SELECT (SELECT COALESCE(SUM(size),0) FROM rec) AS r, (SELECT COALESCE(SUM(size),0) FROM img) AS i, (SELECT COUNT(*) FROM rec WHERE part=0) AS n").first().catch(() => ({ r: 0, i: 0, n: 0 }))));
+  return res.reduce((a, x) => ({ rec: a.rec + (x.r || 0), img: a.img + (x.i || 0), n: a.n + (x.n || 0) }), { rec: 0, img: 0, n: 0 });
 }
 
 // Moves writing to the next shard; whatever that shard still holds is the
 // oldest data, so it is cleared first.
 async function rotate(env, list, idx) {
   const next = (idx + 1) % list.length;
-  await list[next].prepare("DELETE FROM rec").run();
+  await list[next].batch([list[next].prepare("DELETE FROM rec"), list[next].prepare("DELETE FROM img")]);
   await setKV(env, "cur", next);
 }
 
@@ -96,12 +151,12 @@ async function cleanup(env) {
   const [days, mb] = (await getKV(env, "conf", "14/1024")).split("/").map(Number);
   if (days > 0) {
     const cutoff = Date.now() - days * 86400000;
-    for (const db of list) await db.prepare("DELETE FROM rec WHERE ts < ?").bind(cutoff).run();
+    for (const db of list) await db.batch([db.prepare("DELETE FROM rec WHERE ts < ?").bind(cutoff), db.prepare("DELETE FROM img WHERE ts < ?").bind(cutoff)]);
   }
   // Size cap: drop the oldest records until the total fits.
   const cap = Math.min(mb * 1024 * 1024, list.length * SHARD_LIMIT);
-  const sums = await Promise.all(list.map((db) => db.prepare("SELECT COALESCE(SUM(size),0) AS s FROM rec").first()));
-  let total = sums.reduce((a, r) => a + (r ? r.s : 0), 0);
+  const t = await totals(env);
+  let total = t.rec + t.img;
   let guard = 0;
   while (total > cap && guard++ < 20) {
     const olds = await Promise.all(list.map((db) => db.prepare("SELECT MIN(ts) AS t FROM rec").first()));
@@ -112,7 +167,7 @@ async function cleanup(env) {
     const rows = await db.prepare("SELECT ts, size FROM rec ORDER BY ts LIMIT 200").all();
     let drop = 0, upto = bt;
     for (const row of rows.results) { drop += row.size; upto = row.ts; if (total - drop <= cap) break; }
-    await db.prepare("DELETE FROM rec WHERE ts <= ?").bind(upto).run();
+    await db.batch([db.prepare("DELETE FROM rec WHERE ts <= ?").bind(upto), db.prepare("DELETE FROM img WHERE ts <= ?").bind(upto)]);
     total -= drop;
   }
   await setKV(env, "last_cleanup", new Date().toISOString() + " total=" + total + " cap=" + cap);
@@ -124,99 +179,154 @@ const LOGIN = `<!doctype html><meta name=viewport content="width=device-width,in
 
 const APP = `<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><title>对话记录</title>
 <style>
-body{font:15px/1.5 system-ui,-apple-system,"PingFang SC",sans-serif;margin:0;background:#0b1020;color:#e8ecf5}
-header{position:sticky;top:0;background:#0b1020ee;padding:10px 14px;border-bottom:1px solid #223;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
-input,select,button{font:inherit;padding:6px 10px;border-radius:8px;border:1px solid #334;background:#141a30;color:inherit}
+:root{--bg:#0b1020;--card:#141a30;--line:#232a45;--dim:#8a93ad;--fg:#e8ecf5;--acc:#4f8cff}
+*{box-sizing:border-box}body{font:15px/1.55 system-ui,-apple-system,"PingFang SC",sans-serif;margin:0;background:var(--bg);color:var(--fg)}
+header{position:sticky;top:0;z-index:5;background:#0b1020f2;backdrop-filter:blur(6px);padding:10px 14px;border-bottom:1px solid var(--line);display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+input,select,button{font:inherit;padding:6px 10px;border-radius:8px;border:1px solid #334;background:var(--card);color:inherit}button{cursor:pointer}
 main{padding:12px 14px;max-width:1000px;margin:auto}
-.row{padding:10px;border:1px solid #223;border-radius:10px;margin:8px 0;cursor:pointer}.row:hover{background:#141a30}
-.dim{color:#8a93ad;font-size:13px}.msg{border-left:3px solid #445;padding:6px 10px;margin:10px 0;white-space:pre-wrap;word-break:break-word}
-.user{border-color:#4f8cff}.assistant,.model{border-color:#3ecf8e}.system,.developer{border-color:#f5a524}.tool{border-color:#b07cff}
-.role{font-size:12px;color:#8a93ad;text-transform:uppercase}img{max-width:100%;max-height:360px;border-radius:6px}
-pre{white-space:pre-wrap;word-break:break-word;background:#141a30;padding:8px;border-radius:8px;font-size:12px}
-details{margin:8px 0}a{color:#7aa7ff}
+.row{padding:10px 12px;border:1px solid var(--line);border-radius:10px;margin:8px 0;cursor:pointer}.row:hover{background:var(--card)}
+.dim{color:var(--dim);font-size:13px}.err{color:#ff6b6b}
+details.msg{border-left:3px solid #445;margin:10px 0;padding:2px 10px;background:#0f1428;border-radius:0 8px 8px 0}
+details.msg>summary{cursor:pointer;color:var(--dim);font-size:12px;text-transform:uppercase;padding:4px 0;list-style:none}
+details.msg>summary::before{content:"▸ ";}details.msg[open]>summary::before{content:"▾ ";}
+.body{white-space:pre-wrap;word-break:break-word;padding-bottom:6px}
+.user{border-color:#4f8cff}.assistant,.model{border-color:#3ecf8e}.system,.developer{border-color:#f5a524}.tool,.function_call_output{border-color:#b07cff}.reasoning,.thinking{border-color:#6b7280}.function_call{border-color:#e879f9}
+img.pic{max-width:100%;max-height:420px;border-radius:6px;display:block;margin:6px 0;cursor:zoom-in}
+pre{white-space:pre-wrap;word-break:break-word;background:var(--card);padding:8px;border-radius:8px;font-size:12px;margin:4px 0}
+a{color:#7aa7ff}.bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0}
+.ring{display:flex;align-items:center;gap:8px;margin-left:auto}.ring svg{width:40px;height:40px}
+.turns{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}.turn{padding:4px 8px;border:1px solid var(--line);border-radius:8px;font-size:13px;cursor:pointer}.turn.on{border-color:var(--acc);background:#18224a}
+#zoom{position:fixed;inset:0;background:#000d;display:none;align-items:center;justify-content:center;z-index:9}#zoom img{max-width:96vw;max-height:96vh}
 </style>
-<header><b>对话记录</b><input id=q placeholder="令牌 / 模型 / 记录号" size=18><input id=d type=date><button id=go>查询</button><span class=dim id=st></span></header>
-<main id=m></main>
+<header><b>对话记录</b><input id=q placeholder="令牌/模型/内容/记录号" size=16><input id=d type=date><button id=go>查询</button><button id=exl title="导出当前列表">导出列表</button>
+<div class=ring id=ring title=""><svg viewBox="0 0 36 36"><circle cx=18 cy=18 r=15.9 fill=none stroke="#232a45" stroke-width=4 /><circle id=arc cx=18 cy=18 r=15.9 fill=none stroke="#4f8cff" stroke-width=4 stroke-dasharray="0 100" transform="rotate(-90 18 18)" stroke-linecap=round /></svg><div><div id=pct style="font-weight:600">-</div><div class=dim id=cap></div></div></div></header>
+<main id=m></main><div id=zoom onclick="this.style.display='none'"><img></div>
 <script>
 const $=s=>document.querySelector(s),m=$('#m');
-const esc=s=>String(s??'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
-function fmtTs(t){const d=new Date(t);return d.toLocaleString('zh-CN',{hour12:false})}
+const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const fmtTs=t=>new Date(t).toLocaleString('zh-CN',{hour12:false});
+const fmtB=b=>b>=1073741824?(b/1073741824).toFixed(2)+' GB':b>=1048576?(b/1048576).toFixed(1)+' MB':(b/1024).toFixed(0)+' KB';
+async function api(p){const r=await fetch(p);if(r.status==401){location='/login';throw 0}return r}
+function download(name,text,type){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text],{type:type||'application/json'}));a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000)}
+async function stats(){try{const s=await (await api('/api/stats')).json();const p=s.cap?Math.min(100,s.used/s.cap*100):0;
+ $('#arc').setAttribute('stroke-dasharray',p.toFixed(1)+' '+(100-p).toFixed(1));$('#arc').setAttribute('stroke',p>90?'#ff6b6b':p>70?'#f5a524':'#4f8cff');
+ $('#pct').textContent=p.toFixed(p<10?1:0)+'%';$('#cap').textContent=fmtB(s.used)+' / '+fmtB(s.cap)+' · '+(s.days?s.days+' 天':'不限天数');
+ $('#ring').title=s.records+' 条记录（对话 '+fmtB(s.rec)+'，图片 '+fmtB(s.img)+'）· '+s.shards+' 个库 · 上次清理 '+s.last}catch(e){}}
+let LIST=[];
 async function list(){
   const p=new URLSearchParams();if($('#q').value)p.set('q',$('#q').value);if($('#d').value)p.set('date',$('#d').value);
-  const r=await fetch('/api/list?'+p);if(r.status==401)return location='/login';const j=await r.json();
-  $('#st').textContent=j.stat||'';
-  m.innerHTML=j.items.length?'':'<p class=dim>没有记录</p>';
-  for(const it of j.items){const e=document.createElement('div');e.className='row';
-    const u=it.meta.usage||{};const c=it.meta.cost||{};
-    e.innerHTML='<div><b>'+esc(it.model)+'</b> · '+esc(it.token)+' <span class=dim>'+fmtTs(it.ts)+'</span></div><div class=dim>'+esc(it.id)+' · '+(u.promptTokens??'-')+' / '+(u.completionTokens??'-')+' tok · $'+(c.usd!=null?(+c.usd).toFixed(4):'-')+' · '+((it.meta.durationMs||0)/1000).toFixed(1)+'s'+(it.meta.status&&it.meta.status!=200?' · <span style=color:#ff6b6b>'+it.meta.status+'</span>':'')+'</div>';
-    e.onclick=()=>{location.hash=it.id};m.appendChild(e)}
+  m.innerHTML='<p class=dim>加载中…</p>';const j=await (await api('/api/list?'+p)).json();LIST=j.convs;
+  m.innerHTML=LIST.length?'<p class=dim>'+LIST.length+' 个对话（最多显示 100 个）· 设置在下一次请求时同步</p>':'<p class=dim>没有记录</p>';
+  for(const c of LIST){const e=document.createElement('div');e.className='row';
+    e.innerHTML='<div><b>'+esc(c.title||'(无文字)')+'</b></div><div class=dim>'+esc(c.model)+' · '+esc(c.token)+' · '+c.turns+' 轮'+(c.errors?' · <span class=err>'+c.errors+' 失败</span>':'')+' · '+c.tokens.toLocaleString()+' tok · $'+c.usd.toFixed(4)+'</div><div class=dim>'+fmtTs(c.first)+(c.turns>1?' → '+fmtTs(c.ts):'')+(c.turns>1&&c.lastQ&&c.lastQ!==c.title?' · 最后：'+esc(c.lastQ):'')+'</div>';
+    e.onclick=()=>{location.hash='c/'+c.conv};m.appendChild(e)}
 }
+// ---- rendering one record ----
+let MEDIA={};
+function imgTag(src){if(typeof src!=='string')return '';const mm=src.match(/^\\[media:(\\d+)\\]$/);
+  if(mm){const k=MEDIA[mm[1]];return k?'<img class=pic data-k="'+k+'" alt="图片加载中">':'<span class=dim>[图片 '+mm[1]+'，未保存]</span>'}
+  return '<img class=pic loading=lazy src="'+esc(src)+'">'}
 function partHTML(p){
-  if(typeof p==='string')return esc(p);
-  if(!p||typeof p!=='object')return esc(JSON.stringify(p));
+  if(typeof p==='string')return esc(p);if(!p||typeof p!=='object')return esc(JSON.stringify(p));
   const t=p.type;
   if(typeof p.text==='string'&&(!t||/text/.test(t)))return esc(p.text);
-  const img=p.image_url?.url||p.image_url||(p.source?.type==='base64'?'data:'+p.source.media_type+';base64,'+p.source.data:p.source?.url)||(p.inlineData?'data:'+p.inlineData.mimeType+';base64,'+p.inlineData.data:null)||p.fileData?.fileUri;
-  if(img&&typeof img==='string')return '<img loading=lazy src="'+esc(img)+'">';
-  if(t==='tool_result'||t==='function_call_output')return '<div class=role>tool result</div>'+contentHTML(p.content??p.output);
-  if(t==='thinking'&&p.thinking)return '<details><summary class=dim>thinking</summary>'+esc(p.thinking)+'</details>';
+  const src=(typeof p.image_url==='string'?p.image_url:p.image_url?.url)||(p.source?.type==='base64'?(String(p.source.data).startsWith('[media:')?p.source.data:'data:'+p.source.media_type+';base64,'+p.source.data):p.source?.url)||(p.inlineData?(String(p.inlineData.data).startsWith('[media:')?p.inlineData.data:'data:'+p.inlineData.mimeType+';base64,'+p.inlineData.data):null)||p.fileData?.fileUri;
+  if(src&&(t===undefined||/image/.test(t)||p.inlineData||p.fileData))return imgTag(src);
+  if(t==='tool_result'||t==='function_call_output')return block('tool result',contentHTML(p.content??p.output),'tool',false);
+  if(t==='tool_use')return block('tool call · '+(p.name||''),'<pre>'+esc(JSON.stringify(p.input,null,1))+'</pre>','function_call',false);
+  if(t==='thinking'&&p.thinking)return block('thinking',esc(p.thinking),'thinking',false);
   return '<pre>'+esc(JSON.stringify(p,null,1))+'</pre>';
 }
 function contentHTML(c){if(c==null)return '';if(typeof c==='string')return esc(c);if(Array.isArray(c))return c.map(partHTML).join('\\n');return partHTML(c)}
-function msgHTML(role,c,extra){return '<div class="msg '+esc(role)+'"><div class=role>'+esc(role)+'</div>'+contentHTML(c)+(extra?'<pre>'+esc(extra)+'</pre>':'')+'</div>'}
+function block(title,inner,cls,open){return '<details class="msg '+esc(cls)+'"'+(open?' open':'')+'><summary>'+esc(title)+'</summary><div class=body>'+inner+'</div></details>'}
+function msg(role,c,extra){const open=!/system|developer|tool|function|reasoning/.test(role);return block(role,contentHTML(c)+(extra?'<pre>'+esc(extra)+'</pre>':''),role,open)}
 function requestHTML(b){
   if(!b)return '<p class=dim>请求体不是 JSON</p>';let h='';
-  if(b.system)h+=msgHTML('system',b.system);
-  if(b.instructions)h+=msgHTML('system',b.instructions);
-  if(b.systemInstruction||b.system_instruction)h+=msgHTML('system',(b.systemInstruction||b.system_instruction).parts);
-  for(const x of b.messages||[])h+=msgHTML(x.role,x.content,x.tool_calls?JSON.stringify(x.tool_calls,null,1):'');
-  if(typeof b.input==='string')h+=msgHTML('user',b.input);
+  if(b.system)h+=msg('system',b.system);if(b.instructions)h+=msg('system',b.instructions);
+  if(b.systemInstruction||b.system_instruction)h+=msg('system',(b.systemInstruction||b.system_instruction).parts);
+  for(const x of b.messages||[])h+=msg(x.role,x.content,x.tool_calls?JSON.stringify(x.tool_calls,null,1):'');
+  if(typeof b.input==='string')h+=msg('user',b.input);
   else for(const x of (Array.isArray(b.input)?b.input:[])){
-    if(x.type==='function_call')h+=msgHTML('assistant','',x.name+' '+x.arguments);
-    else if(x.type==='function_call_output')h+=msgHTML('tool',x.output);
-    else if(x.type==='reasoning')h+='<details><summary class=dim>reasoning</summary><pre>'+esc(JSON.stringify(x.summary||x,null,1))+'</pre></details>';
-    else h+=msgHTML(x.role||x.type,x.content??x.text??x);
+    if(x.type==='function_call')h+=block('tool call · '+x.name,'<pre>'+esc(x.arguments)+'</pre>','function_call',false);
+    else if(x.type==='function_call_output')h+=block('tool result',contentHTML(x.output),'tool',false);
+    else if(x.type==='reasoning')h+=block('reasoning',esc((x.summary||[]).map(s=>s.text).join('\\n')||JSON.stringify(x)),'reasoning',false);
+    else h+=msg(x.role||x.type||'item',x.content??x.text??x);
   }
-  for(const x of b.contents||[])h+=msgHTML(x.role||'user',x.parts);
-  if(b.prompt)h+=msgHTML('user',b.prompt);
+  for(const x of b.contents||[])h+=msg(x.role||'user',x.parts);
+  if(b.prompt)h+=msg('user',b.prompt);
+  if(b.tools)h+=block('tools ('+b.tools.length+')','<pre>'+esc(JSON.stringify(b.tools,null,1))+'</pre>','system',false);
   return h;
 }
-function replyText(res){
-  if(!res)return {text:'',think:''};let text='',think='',tools=[];
+function replyOf(res){
+  let text='',think='',tools=[];if(!res)return {text,think,tools};
   const take=d=>{if(!d||typeof d!=='object')return;
-    for(const ch of d.choices||[]){const x=ch.delta||ch.message||{};if(x.content)text+=typeof x.content==='string'?x.content:'';if(x.reasoning_content)think+=x.reasoning_content;if(x.reasoning)think+=x.reasoning;if(x.tool_calls)tools.push(x.tool_calls)}
-    if(d.type==='response.output_text.delta')text+=d.delta||'';
-    if(/reasoning.*delta/.test(d.type||'')&&typeof d.delta==='string')think+=d.delta;
-    if(d.type==='response.output_item.done'&&d.item&&/call/.test(d.item.type))tools.push(d.item);
-    if(d.type==='content_block_delta'){const x=d.delta||{};if(x.text)text+=x.text;if(x.thinking)think+=x.thinking;if(x.partial_json)text+='';}
-    if(d.type==='content_block_start'&&d.content_block?.type==='tool_use')tools.push(d.content_block);
+    for(const ch of d.choices||[]){const x=ch.delta||ch.message||{};if(typeof x.content==='string')text+=x.content;if(x.reasoning_content)think+=x.reasoning_content;if(typeof x.reasoning==='string')think+=x.reasoning;if(x.tool_calls)tools.push(x.tool_calls)}
+    const ty=d.type||'';
+    if(ty==='response.output_text.delta')text+=d.delta||'';
+    if(/reasoning.*text\\.delta/.test(ty)&&typeof d.delta==='string')think+=d.delta;
+    if(ty==='response.output_item.done'&&d.item&&/call/.test(d.item.type))tools.push(d.item);
+    if(ty==='response.failed'||ty==='error')tools.push(d);
+    if(ty==='content_block_delta'){const x=d.delta||{};if(x.text)text+=x.text;if(x.thinking)think+=x.thinking}
+    if(ty==='content_block_start'&&d.content_block?.type==='tool_use')tools.push(d.content_block);
     for(const c of d.candidates||[])for(const p of c.content?.parts||[]){if(p.thought)think+=p.text||'';else if(p.text)text+=p.text;if(p.functionCall)tools.push(p.functionCall)}
-    if(Array.isArray(d.content))for(const p of d.content){if(p.type==='text')text+=p.text;if(p.type==='thinking')think+=p.thinking;if(p.type==='tool_use')tools.push(p)}
-    if(Array.isArray(d.output))for(const o of d.output){if(o.type==='message')for(const p of o.content||[])text+=p.text||'';else if(/call/.test(o.type))tools.push(o)}
+    if(!ty&&Array.isArray(d.content))for(const p of d.content){if(p.type==='text')text+=p.text;if(p.type==='thinking')think+=p.thinking;if(p.type==='tool_use')tools.push(p)}
+    if(!res.events&&Array.isArray(d.output))for(const o of d.output){if(o.type==='message')for(const p of o.content||[])text+=p.text||'';else if(o.type==='reasoning')think+=(o.summary||[]).map(s=>s.text).join('\\n');else if(/call/.test(o.type))tools.push(o)}
   };
   if(res.events)for(const e of res.events)take(e.data);else take(res.body);
   return {text,think,tools};
 }
-async function show(id){
-  m.innerHTML='<p class=dim>加载中…</p>';
-  const r=await fetch('/api/rec/'+encodeURIComponent(id));if(r.status==401)return location='/login';
-  if(!r.ok){m.innerHTML='<p>找不到记录（可能已被清理）</p>';return}
-  const j=await r.json();let rec;
-  try{rec=JSON.parse(j.body)}catch(e){m.innerHTML='<p class=dim>记录被截断，显示原文</p><pre>'+esc(j.body)+'</pre>';return}
-  const meta=rec.meta||{},u=meta.usage||{};
-  let h='<p><a href="#">← 返回</a></p><h3>'+esc(meta.model)+' <span class=dim>'+esc(id)+'</span></h3><p class=dim>'+fmtTs(meta.startedAt)+' · '+esc(meta.token?.name)+' · 渠道 '+esc(meta.channel?.id)+' · '+(u.promptTokens??'-')+' / '+(u.completionTokens??'-')+' tok · $'+(meta.cost?.usd??'-')+' · 首字 '+((meta.firstResponseMs||0)/1000).toFixed(1)+'s · 总 '+((meta.durationMs||0)/1000).toFixed(1)+'s'+(j.truncated?' · <b>已截断</b>':'')+'</p>';
-  if(rec.error)h+='<pre>'+esc(JSON.stringify(rec.error,null,1))+'</pre>';
-  h+='<h4>请求</h4>'+requestHTML(rec.request);
-  const rt=replyText(rec.response);
-  h+='<h4>回复</h4>';
-  if(rt.think)h+='<details><summary class=dim>思考过程</summary><div class=msg>'+esc(rt.think)+'</div></details>';
-  h+=msgHTML('assistant',rt.text,rt.tools&&rt.tools.length?JSON.stringify(rt.tools,null,1):'');
-  h+='<details><summary class=dim>原始 JSON</summary><pre>'+esc(j.body.slice(0,400000))+'</pre></details>';
-  m.innerHTML=h;scrollTo(0,0);
+function toMarkdown(rec){
+  const b=rec.request||{},meta=rec.meta||{},r=replyOf(rec.response);const out=['# '+(meta.title||meta.id),'','- 模型：'+meta.model,'- 时间：'+fmtTs(meta.startedAt),'- 令牌：'+(meta.token?.name||''),'- 用量：'+(meta.usage?.promptTokens??'-')+' / '+(meta.usage?.completionTokens??'-')+' tok，$'+(meta.cost?.usd??'-'),''];
+  const txt=c=>typeof c==='string'?c:Array.isArray(c)?c.map(p=>typeof p==='string'?p:p.text??(p.type&&/image/.test(p.type)||p.inlineData||p.source?'[图片]':'')).join('\\n'):'';
+  const items=[];if(b.system)items.push(['system',txt(b.system)]);if(b.instructions)items.push(['system',b.instructions]);
+  for(const x of b.messages||[])items.push([x.role,txt(x.content)]);
+  if(Array.isArray(b.input))for(const x of b.input){if(x.type==='function_call')items.push(['tool call',x.name+' '+x.arguments]);else if(x.type==='function_call_output')items.push(['tool result',txt(x.output)]);else if(x.role)items.push([x.role,txt(x.content)])}else if(typeof b.input==='string')items.push(['user',b.input]);
+  for(const x of b.contents||[])items.push([x.role,txt(x.parts)]);
+  for(const [role,t] of items){out.push('## '+role,'',t,'')}
+  if(r.think)out.push('## assistant（思考）','',r.think,'');out.push('## assistant','',r.text,'');return out.join('\\n');
 }
-function route(){location.hash.length>1?show(location.hash.slice(1)):list()}
-$('#go').onclick=()=>{location.hash='';list()};onhashchange=route;route();
-</script>`;
+async function loadImages(){for(const el of document.querySelectorAll('img[data-k]')){const k=el.dataset.k;el.removeAttribute('data-k');try{const r=await fetch('/api/img/'+k);if(r.ok){el.src=await r.text();el.alt=''}else el.replaceWith(Object.assign(document.createElement('span'),{className:'dim',textContent:'[图片未保存]'}))}catch(e){}}}
+document.addEventListener('click',e=>{if(e.target.classList?.contains('pic')&&e.target.src){$('#zoom img').src=e.target.src;$('#zoom').style.display='flex'}});
+let CUR=null;
+async function getRec(id){const r=await api('/api/rec/'+encodeURIComponent(id));if(!r.ok)return null;const j=await r.json();try{const rec=JSON.parse(j.body);rec._truncated=j.truncated;return rec}catch(e){return {_raw:j.body,_truncated:true}}}
+async function showConv(conv,pick){
+  m.innerHTML='<p class=dim>加载中…</p>';
+  const j=await (await api('/api/conv/'+encodeURIComponent(conv))).json();const turns=j.turns;
+  if(!turns.length){m.innerHTML='<p><a href="#">← 返回</a></p><p>找不到对话（可能已被清理）</p>';return}
+  const id=pick||turns[turns.length-1].id;const rec=await getRec(id);CUR={conv,turns,rec,id};
+  let h='<p><a href="#">← 返回</a></p>';
+  h+='<div class=turns>'+turns.map((t,i)=>'<span class="turn'+(t.id===id?' on':'')+'" data-id="'+t.id+'" title="'+esc(t.last)+'">'+(i+1)+'. '+esc(new Date(t.ts).toLocaleTimeString('zh-CN',{hour12:false}))+(t.status&&t.status!=200?' <span class=err>'+t.status+'</span>':'')+'</span>').join('')+'</div>';
+  h+='<div class=bar><button id=exj>导出 JSON</button><button id=exm>导出 Markdown</button><button id=exc>导出整个对话</button><button id=fold>全部折叠</button><button id=unfold>全部展开</button></div>';
+  if(!rec){m.innerHTML=h+'<p>记录已被清理</p>';bind();return}
+  if(rec._raw!==undefined){m.innerHTML=h+'<p class=dim>记录被截断，显示原文</p><pre>'+esc(rec._raw.slice(0,400000))+'</pre>';bind();return}
+  const meta=rec.meta||{},u=meta.usage||{};MEDIA={};for(const x of rec.media||[])MEDIA[x.index]=x.k;
+  h+='<h3>'+esc(meta.title||meta.model)+'</h3><p class=dim>'+esc(meta.model)+' · '+esc(id)+' · '+fmtTs(meta.startedAt)+' · '+esc(meta.token?.name)+' · 渠道 '+esc(meta.channel?.id)+' · '+(u.promptTokens??'-')+' / '+(u.completionTokens??'-')+' tok · $'+(meta.cost?.usd??'-')+' · 首字 '+((meta.firstResponseMs||0)/1000).toFixed(1)+'s · 总 '+((meta.durationMs||0)/1000).toFixed(1)+'s'+(rec._truncated?' · <b>已截断</b>':'')+'</p>';
+  if(rec.error)h+='<pre class=err>'+esc(JSON.stringify(rec.error,null,1))+'</pre>';
+  h+='<h4>请求</h4>'+requestHTML(rec.request);
+  const r=replyOf(rec.response);h+='<h4>回复</h4>';
+  if(r.think)h+=block('思考过程',esc(r.think),'reasoning',false);
+  h+=block('assistant',esc(r.text),'assistant',true);
+  if(r.tools.length)h+=block('tool calls / 事件','<pre>'+esc(JSON.stringify(r.tools,null,1))+'</pre>','function_call',false);
+  h+=block('原始 JSON','<pre>'+esc(JSON.stringify(rec,null,1).slice(0,300000))+'</pre>','system',false);
+  m.innerHTML=h;bind();loadImages();
+}
+function bind(){
+  document.querySelectorAll('.turn').forEach(e=>e.onclick=()=>{location.hash='c/'+CUR.conv+'/'+e.dataset.id});
+  const name=(CUR.rec?.meta?.title||CUR.id).slice(0,30).replace(/[\\\\/:*?"<>|\\s]+/g,'_');
+  $('#exj')&&($('#exj').onclick=()=>download(name+'.json',JSON.stringify(CUR.rec,null,1)));
+  $('#exm')&&($('#exm').onclick=()=>download(name+'.md',toMarkdown(CUR.rec),'text/markdown'));
+  $('#exc')&&($('#exc').onclick=async()=>{const all=[];for(const t of CUR.turns)all.push(await getRec(t.id));download(name+'-对话.json',JSON.stringify(all,null,1))});
+  $('#fold')&&($('#fold').onclick=()=>document.querySelectorAll('details.msg').forEach(d=>d.open=false));
+  $('#unfold')&&($('#unfold').onclick=()=>document.querySelectorAll('details.msg').forEach(d=>d.open=true));
+  scrollTo(0,0);
+}
+$('#exl').onclick=async()=>{if(!LIST.length)return alert('列表为空');if(!confirm('导出当前列表 '+LIST.length+' 个对话（每个对话的最后一轮包含完整历史）？'))return;
+  const all=[];$('#exl').disabled=true;for(let i=0;i<LIST.length;i++){$('#exl').textContent='导出中 '+(i+1)+'/'+LIST.length;all.push(await getRec(LIST[i].last))}
+  $('#exl').disabled=false;$('#exl').textContent='导出列表';download('对话记录-'+new Date().toISOString().slice(0,10)+'.json',JSON.stringify(all,null,1))};
+function route(){const h=location.hash.slice(1);if(h.startsWith('c/')){const [_,c,id]=h.split('/');showConv(c,id)}else if(/^\\d{8}-\\d{6}-/.test(h)){showConv(h)}else list()}
+$('#go').onclick=()=>{if(location.hash)location.hash='';else list()};onhashchange=route;route();stats();
+</script>
+`;
 
 async function apiList(url, env) {
   const q = (url.searchParams.get("q") || "").trim();
@@ -224,14 +334,39 @@ async function apiList(url, env) {
   let from = 0, to = Date.now() + 86400000;
   if (date && /^\d{4}-\d{2}-\d{2}$/.test(date)) { from = Date.parse(date + "T00:00:00+08:00"); to = from + 86400000; }
   const list = shards(env);
-  const sql = "SELECT id, ts, token, model, meta FROM rec WHERE part=0 AND ts>=? AND ts<?" + (q ? " AND (token LIKE ? OR model LIKE ? OR id LIKE ?)" : "") + " ORDER BY ts DESC LIMIT 100";
-  const args = q ? [from, to, "%" + q + "%", "%" + q + "%", "%" + q + "%"] : [from, to];
+  const sql = "SELECT id, ts, token, model, meta, conv FROM rec WHERE part=0 AND ts>=? AND ts<?" + (q ? " AND (token LIKE ? OR model LIKE ? OR id LIKE ? OR meta LIKE ?)" : "") + " ORDER BY ts DESC LIMIT 400";
+  const args = q ? [from, to, "%" + q + "%", "%" + q + "%", "%" + q + "%", "%" + q + "%"] : [from, to];
   const res = await Promise.all(list.map((db) => db.prepare(sql).bind(...args).all().catch(() => ({ results: [] }))));
-  const items = res.flatMap((r) => r.results).sort((a, b) => b.ts - a.ts).slice(0, 100)
-    .map((r) => { let meta = {}; try { meta = JSON.parse(r.meta); } catch (e) {} return { id: r.id, ts: r.ts, token: r.token, model: r.model, meta: meta }; });
+  const rows = res.flatMap((r) => r.results).sort((a, b) => b.ts - a.ts);
+  const convs = new Map();
+  for (const r of rows) {
+    let m = {};
+    try { m = JSON.parse(r.meta); } catch (e) {}
+    const key = r.conv || r.id;
+    let c = convs.get(key);
+    if (!c) { c = { conv: key, last: r.id, ts: r.ts, first: r.ts, token: r.token, model: r.model, title: m.title || m.last || "", lastQ: m.last || "", turns: 0, usd: 0, tokens: 0, errors: 0 }; convs.set(key, c); }
+    c.turns++;
+    c.first = r.ts;
+    c.usd += (m.cost && Number(m.cost.usd)) || 0;
+    c.tokens += ((m.usage && m.usage.promptTokens) || 0) + ((m.usage && m.usage.completionTokens) || 0);
+    if (m.status && m.status !== 200) c.errors++;
+    if (!c.title && m.title) c.title = m.title;
+  }
   const conf = await getKV(env, "conf", "14/1024");
-  const [d, mb] = conf.split("/");
-  return json({ items, stat: "保留 " + (d === "0" ? "不限天数" : d + " 天") + " / " + (mb >= 1024 ? mb / 1024 + " GB" : mb + " MB") + " · " + list.length + " 个库（设置在下一次请求时同步）" });
+  return json({ convs: Array.from(convs.values()).slice(0, 100), conf: conf });
+}
+
+async function apiConv(conv, env) {
+  const res = await Promise.all(shards(env).map((db) => db.prepare("SELECT id, ts, model, meta FROM rec WHERE part=0 AND (conv=? OR id=?) ORDER BY ts").bind(conv, conv).all().catch(() => ({ results: [] }))));
+  const rows = res.flatMap((r) => r.results).sort((a, b) => a.ts - b.ts).map((r) => { let m = {}; try { m = JSON.parse(r.meta); } catch (e) {} return { id: r.id, ts: r.ts, model: r.model, last: m.last || "", status: m.status, usage: m.usage, cost: m.cost, durationMs: m.durationMs }; });
+  return json({ turns: rows });
+}
+
+async function apiStats(env) {
+  const [days, mb] = (await getKV(env, "conf", "14/1024")).split("/").map(Number);
+  const t = await totals(env);
+  const cap = Math.min(mb * 1024 * 1024, shards(env).length * SHARD_LIMIT);
+  return json({ used: t.rec + t.img, rec: t.rec, img: t.img, records: t.n, cap: cap, days: days, mb: mb, shards: shards(env).length, last: await getKV(env, "last_cleanup", "") });
 }
 
 async function apiRec(id, env) {
@@ -246,6 +381,7 @@ export default {
     const url = new URL(req.url);
     if (url.pathname === "/health") return json({ ok: true, shards: shards(env).length });
     if (url.pathname === "/ingest" && req.method === "POST") return ingest(req, env);
+    if (url.pathname === "/img" && req.method === "POST") return putImage(req, env);
     if (url.pathname === "/setup" && req.method === "POST") {
       if (!eq(req.headers.get("Authorization") || "", "Bearer " + env.INGEST_TOKEN)) return json({ error: "unauthorized" }, 401);
       for (const db of shards(env)) await ensure(db);
@@ -265,6 +401,9 @@ export default {
     if (url.pathname === "/") return html(APP);
     if (url.pathname === "/api/list") return apiList(url, env);
     if (url.pathname.startsWith("/api/rec/")) return apiRec(decodeURIComponent(url.pathname.slice(9)), env);
+    if (url.pathname.startsWith("/api/conv/")) return apiConv(decodeURIComponent(url.pathname.slice(10)), env);
+    if (url.pathname.startsWith("/api/img/")) return getImage(url.pathname.slice(9), env);
+    if (url.pathname === "/api/stats") return apiStats(env);
     if (url.pathname === "/api/cleanup" && req.method === "POST") { await cleanup(env); return json({ ok: true, last: await getKV(env, "last_cleanup", "") }); }
     return new Response("not found", { status: 404 });
   },
