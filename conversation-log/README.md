@@ -13,7 +13,7 @@ New API 请求处理插件 + Cloudflare Worker，免费保存每次请求和回�
 Root → 插件管理 → 上传插件 → 从 URL 导入：
 
 ```
-https://raw.githubusercontent.com/565431hzhang/newapi-image-to-url/main/conversation-log/plugin.js
+https://raw.githubusercontent.com/565431hzhang/newapi-plugins/main/conversation-log/plugin.js
 ```
 
 然后在「请求处理」添加实例（范围选全部请求），填 Worker 地址和上传令牌。

@@ -2,7 +2,7 @@
 // Uploads inline (base64 / data URL) images to your own image store and sends
 // links upstream instead. Use it on channels whose upstream refuses inline images.
 //
-// Companion Worker: see worker/ in https://github.com/565431hzhang/newapi-image-to-url
+// Companion Worker: see image-to-url/worker/ in https://github.com/565431hzhang/newapi-plugins
 
 export const meta = {
   apiVersion: 1,
@@ -11,7 +11,7 @@ export const meta = {
   icon: "text:IU",
   version: "1.0.0",
   author: {name: "565431hzhang", url: "https://github.com/565431hzhang"},
-  website: "https://github.com/565431hzhang/newapi-image-to-url",
+  website: "https://github.com/565431hzhang/newapi-plugins/tree/main/image-to-url",
   description: {
     en: "Upload inline images to your store and send links upstream",
     zh: "把内联图片上传到你的存储，改用链接发给上游",

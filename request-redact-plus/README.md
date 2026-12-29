@@ -11,7 +11,7 @@
 Root 账号 → 插件管理 → 上传插件 → 从 URL 导入：
 
 ```
-https://raw.githubusercontent.com/565431hzhang/newapi-image-to-url/main/request-redact-plus/plugin.js
+https://raw.githubusercontent.com/565431hzhang/newapi-plugins/main/request-redact-plus/plugin.js
 ```
 
 然后在「请求处理」里添加实例。若已有官方「请求脱敏」实例，先停用它，避免两个插件重复处理。
