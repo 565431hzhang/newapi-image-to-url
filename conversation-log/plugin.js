@@ -10,7 +10,7 @@ export const meta = {
     en: "Shows a preview of each question and answer in the usage log and keeps the full conversation in Cloudflare D1",
     zh: "在使用日志里显示每次提问和回答的预览，完整对话存到 Cloudflare D1，可在网页里查看",
   },
-  version: "1.1.0",
+  version: "1.2.0",
   author: { name: "565431hzhang" },
   configSchema: {
     type: "object",
@@ -63,12 +63,21 @@ export const meta = {
       },
       saveImages: {
         type: "boolean",
-        title: { en: "Save images", zh: "保存图片" },
+        title: { en: "Save images and files", zh: "保存图片和文件" },
         description: {
-          en: "Uploads the images of the newest user turn (up to 4, each up to 1.4 MB) while the request is sent, so the viewer can show them. Adds one upload per new image",
-          zh: "发送请求时上传本轮新发的图片（最多 4 张，每张不超过 1.4MB），查看页才能显示。每张新图多一次上传",
+          en: "Uploads the images and files (PDF, audio...) of the newest user turn while the request is sent, so the viewer can show or download them. Up to 4 per request; a big file delays the request by its upload time",
+          zh: "发送请求时上传本轮新发的图片和文件（PDF、音频等），查看页才能显示或下载。每次请求最多 4 个；大文件会让请求多等它的上传时间",
         },
         default: true,
+      },
+      fileMaxMB: {
+        type: "integer",
+        title: { en: "Largest file to save (MB)", zh: "单个文件上限（MB）" },
+        description: { en: "Larger files are not saved", zh: "超过的文件不保存" },
+        minimum: 1,
+        maximum: 30,
+        default: 30,
+        visibleWhen: { saveImages: true },
       },
       preview: {
         type: "boolean",
@@ -187,11 +196,10 @@ export function validateConfig(config) {
   if (!config.endpoint) throw new Error("Worker address is required");
 }
 
-const IMAGE_MAX = 1400000;
-const IMAGE_FETCHES = 4;
+const FILE_FETCHES = 4;
 
 // The index of the last assistant turn in the body's conversation list, so
-// only images after it, which earlier records do not hold yet, go up.
+// only files after it, which earlier records do not hold yet, go up.
 function newTurnStart(body) {
   for (const key of ["messages", "input", "contents"]) {
     const list = body && body[key];
@@ -206,22 +214,27 @@ function newTurnStart(body) {
 }
 
 // The host streams each "[media:N]" string of a fetch body as that file's
-// data URL, so the gateway never copies the image in JavaScript.
-function uploadImages(ctx, body) {
+// data URL, so the gateway never copies the file in JavaScript. Smaller files
+// go first so the hook's time budget covers as many as it can.
+function uploadFiles(ctx, body) {
   const start = newTurnStart(body);
-  let sent = 0;
+  const max = Math.min(30, Math.max(1, Number(ctx.config.fileMaxMB) || 30)) * 1024 * 1024;
+  const files = [];
   for (const file of utils.attachments()) {
-    if (sent >= IMAGE_FETCHES) break;
-    if (file.kind !== "image" || !file.ref || !file.size || file.size > IMAGE_MAX) continue;
-    const seg = file.path.split("/");
+    if (!file.ref || !file.size || file.size > max) continue;
+    const seg = String(file.path || "").split("/");
     if (start.key && (seg[1] !== start.key || Number(seg[2]) <= start.index)) continue;
-    sent++;
+    files.push(file);
+  }
+  files.sort((a, b) => a.size - b.size);
+  const base = String(ctx.config.endpoint).replace(/\/+$/, "") + "/file?k=b";
+  for (const file of files.slice(0, FILE_FETCHES)) {
     try {
       utils.fetch({
-        url: String(ctx.config.endpoint).replace(/\/+$/, "") + "/img",
+        url: base + file.size,
         method: "POST",
         headers: { Authorization: "Bearer " + ctx.config.token, "Content-Type": "application/json" },
-        body: JSON.stringify({ k: "b" + file.size, d: file.ref }),
+        body: JSON.stringify({ d: file.ref }),
       });
     } catch (e) {}
   }
@@ -230,7 +243,7 @@ function uploadImages(ctx, body) {
 export function ingress(ctx, req) {
   const id = newId(utils.unixNow() * 1000);
   if (ctx.config.saveImages !== false && req.form !== true) {
-    try { uploadImages(ctx, req.body); } catch (e) {}
+    try { uploadFiles(ctx, req.body); } catch (e) {}
   }
   if (ctx.config.preview === false) return { action: "continue", notice: { zh: "记录 " + id, en: "记录 " + id } };
   const head = "记录 " + id + "｜问：";

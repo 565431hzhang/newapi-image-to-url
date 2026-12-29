@@ -9,6 +9,8 @@ const SCHEMA = [
   "CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)",
   "CREATE TABLE IF NOT EXISTS img (k TEXT PRIMARY KEY, ts INTEGER NOT NULL, data TEXT NOT NULL, size INTEGER NOT NULL)",
   "CREATE INDEX IF NOT EXISTS img_ts ON img (ts)",
+  "CREATE TABLE IF NOT EXISTS blob (k TEXT NOT NULL, part INTEGER NOT NULL, ts INTEGER NOT NULL, mime TEXT, parts INTEGER, data BLOB NOT NULL, size INTEGER NOT NULL, PRIMARY KEY (k, part))",
+  "CREATE INDEX IF NOT EXISTS blob_ts ON blob (ts)",
 ];
 const MIGRATE = [
   "ALTER TABLE rec ADD COLUMN conv TEXT",
@@ -122,19 +124,93 @@ async function putImage(req, env) {
   return json({ ok: true });
 }
 
+// A file of a request (image, PDF, audio...), streamed in as the body
+// {"d":"data:<mime>;base64,..."} the gateway host fills in. The base64 text is
+// stored as it arrives in rows of under 2 MB, never decoded or parsed here.
+const BLOB_ROW = 1900000;
+const DEC = new TextDecoder("latin1");
+const BLOB_MAX = 42 * 1024 * 1024;
+async function putFile(req, env, url) {
+  const auth = req.headers.get("Authorization") || "";
+  if (!eq(auth, "Bearer " + env.INGEST_TOKEN)) return json({ error: "unauthorized" }, 401);
+  const k = url.searchParams.get("k") || "";
+  if (!/^b\d{1,10}$/.test(k) || !req.body) return json({ error: "bad file" }, 400);
+  const list = shards(env);
+  const db = list[Math.min(parseInt(await getKV(env, "cur", "0"), 10) || 0, list.length - 1)];
+  const ts = Date.now();
+  const reader = req.body.getReader();
+  let head = new Uint8Array(0), mime = null;
+  let buf = new Uint8Array(BLOB_ROW), n = 0, part = 0, total = 0;
+  const flush = async (len) => {
+    if (part === 0) await db.prepare("DELETE FROM blob WHERE k=?").bind(k).run();
+    await db.prepare("INSERT INTO blob (k,part,ts,mime,data,size) VALUES (?,?,?,?,?,?)").bind(k, part, ts, mime, DEC.decode(buf.subarray(0, len)), len).run();
+    part++;
+  };
+  const put = async (bytes) => {
+    let off = 0;
+    while (off < bytes.length) {
+      if (n === BLOB_ROW) { await flush(BLOB_ROW - 16); buf.copyWithin(0, BLOB_ROW - 16); n = 16; }
+      const take = Math.min(bytes.length - off, BLOB_ROW - n);
+      buf.set(bytes.subarray(off, off + take), n); n += take; off += take;
+    }
+  };
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > BLOB_MAX) { try { await reader.cancel(); } catch (e) {} return json({ error: "too large" }, 413); }
+    if (mime === null) {
+      const h = new Uint8Array(head.length + value.length); h.set(head); h.set(value, head.length); head = h;
+      const text = new TextDecoder().decode(head.subarray(0, 400));
+      const m = text.match(/"d"\s*:\s*"data:([a-zA-Z0-9.+\/-]{1,100})(?:;[^,"]{0,100})?;base64,/);
+      if (m) { mime = m[1]; const at = new TextEncoder().encode(text.slice(0, m.index + m[0].length)).length; await put(head.subarray(at)); head = null; }
+      else if (head.length > 400) return json({ error: "bad file" }, 400);
+      continue;
+    }
+    await put(value);
+  }
+  if (mime === null) return json({ error: "bad file" }, 400);
+  while (n > 0 && (buf[n - 1] === 0x22 || buf[n - 1] === 0x7d || buf[n - 1] <= 0x20)) n--;
+  if (n > 0 || part === 0) await flush(n);
+  await db.prepare("UPDATE blob SET parts=? WHERE k=? AND part=0").bind(part, k).run();
+  return json({ ok: true, parts: part });
+}
+
+async function getFile(k, env) {
+  const list = shards(env);
+  const heads = await Promise.all(list.map((db) => db.prepare("SELECT ts, mime, parts FROM blob WHERE k=? AND part=0").bind(k).first().catch(() => null)));
+  let bi = -1;
+  heads.forEach((r, i) => { if (r && r.parts && (bi < 0 || r.ts > heads[bi].ts)) bi = i; });
+  if (bi < 0) return null;
+  const db = list[bi], h = heads[bi];
+  let i = -1;
+  const enc = new TextEncoder();
+  const stream = new ReadableStream({
+    async pull(ctl) {
+      if (i < 0) { ctl.enqueue(enc.encode("data:" + h.mime + ";base64,")); i = 0; return; }
+      if (i >= h.parts) { ctl.close(); return; }
+      const r = await db.prepare("SELECT data FROM blob WHERE k=? AND part=?").bind(k, i).first();
+      i++;
+      if (!r) { ctl.close(); return; }
+      ctl.enqueue(typeof r.data === "string" ? enc.encode(r.data) : new Uint8Array(r.data));
+    },
+  });
+  return new Response(stream, { headers: { "Content-Type": "text/plain", "X-Mime": h.mime, "Cache-Control": "private, max-age=86400" } });
+}
+
 async function getImage(k, env) {
-  if (!/^b\d{1,9}$/.test(k)) return new Response("bad", { status: 400 });
+  if (!/^b\d{1,10}$/.test(k)) return new Response("bad", { status: 400 });
   const res = await Promise.all(shards(env).map((db) => db.prepare("SELECT data, ts FROM img WHERE k=?").bind(k).first().catch(() => null)));
   let best = null;
   for (const r of res) if (r && (!best || r.ts > best.ts)) best = r;
-  if (!best) return new Response("not found", { status: 404 });
+  if (!best) return (await getFile(k, env)) || new Response("not found", { status: 404 });
   // The browser turns the data URL into the picture; the Worker does no decoding.
   return new Response(best.data, { headers: { "Content-Type": "text/plain", "Cache-Control": "private, max-age=86400" } });
 }
 
 async function totals(env) {
   const list = shards(env);
-  const res = await Promise.all(list.map((db) => db.prepare("SELECT (SELECT COALESCE(SUM(size),0) FROM rec) AS r, (SELECT COALESCE(SUM(size),0) FROM img) AS i, (SELECT COUNT(*) FROM rec WHERE part=0) AS n").first().catch(() => ({ r: 0, i: 0, n: 0 }))));
+  const res = await Promise.all(list.map((db) => db.prepare("SELECT (SELECT COALESCE(SUM(size),0) FROM rec) AS r, ((SELECT COALESCE(SUM(size),0) FROM img) + (SELECT COALESCE(SUM(size),0) FROM blob)) AS i, (SELECT COUNT(*) FROM rec WHERE part=0) AS n").first().catch(() => ({ r: 0, i: 0, n: 0 }))));
   return res.reduce((a, x) => ({ rec: a.rec + (x.r || 0), img: a.img + (x.i || 0), n: a.n + (x.n || 0) }), { rec: 0, img: 0, n: 0 });
 }
 
@@ -142,7 +218,7 @@ async function totals(env) {
 // oldest data, so it is cleared first.
 async function rotate(env, list, idx) {
   const next = (idx + 1) % list.length;
-  await list[next].batch([list[next].prepare("DELETE FROM rec"), list[next].prepare("DELETE FROM img")]);
+  await list[next].batch([list[next].prepare("DELETE FROM rec"), list[next].prepare("DELETE FROM img"), list[next].prepare("DELETE FROM blob")]);
   await setKV(env, "cur", next);
 }
 
@@ -151,7 +227,7 @@ async function cleanup(env) {
   const [days, mb] = (await getKV(env, "conf", "14/1024")).split("/").map(Number);
   if (days > 0) {
     const cutoff = Date.now() - days * 86400000;
-    for (const db of list) await db.batch([db.prepare("DELETE FROM rec WHERE ts < ?").bind(cutoff), db.prepare("DELETE FROM img WHERE ts < ?").bind(cutoff)]);
+    for (const db of list) await db.batch([db.prepare("DELETE FROM rec WHERE ts < ?").bind(cutoff), db.prepare("DELETE FROM img WHERE ts < ?").bind(cutoff), db.prepare("DELETE FROM blob WHERE ts < ?").bind(cutoff)]);
   }
   // Size cap: drop the oldest records until the total fits.
   const cap = Math.min(mb * 1024 * 1024, list.length * SHARD_LIMIT);
@@ -167,7 +243,7 @@ async function cleanup(env) {
     const rows = await db.prepare("SELECT ts, size FROM rec ORDER BY ts LIMIT 200").all();
     let drop = 0, upto = bt;
     for (const row of rows.results) { drop += row.size; upto = row.ts; if (total - drop <= cap) break; }
-    await db.batch([db.prepare("DELETE FROM rec WHERE ts <= ?").bind(upto), db.prepare("DELETE FROM img WHERE ts <= ?").bind(upto)]);
+    await db.batch([db.prepare("DELETE FROM rec WHERE ts <= ?").bind(upto), db.prepare("DELETE FROM img WHERE ts <= ?").bind(upto), db.prepare("DELETE FROM blob WHERE ts <= ?").bind(upto)]);
     total -= drop;
   }
   await setKV(env, "last_cleanup", new Date().toISOString() + " total=" + total + " cap=" + cap);
@@ -229,18 +305,23 @@ async function list(){
 }
 // ---- rendering one record ----
 let MEDIA={};
-function imgTag(src){if(typeof src!=='string')return '';const mm=src.match(/^\\[media:(\\d+)\\]$/);
-  if(mm){const k=MEDIA[mm[1]];return k?'<img class=pic data-k="'+k+'" alt="图片加载中">':'<span class=dim>[图片 '+mm[1]+'，未保存]</span>'}
+const fmtSz=b=>b>=1048576?(b/1048576).toFixed(1)+' MB':(b/1024).toFixed(0)+' KB';
+function fileLink(n,p){const x=MEDIA[n];const name=(p&&(p.filename||p.file?.filename||p.name||p.title))||('文件 '+n);
+  if(!x)return '<span class=dim>[文件 '+esc(name)+'，未保存]</span>';
+  const sz=+String(x.k).slice(1);return '<a href="#" class=dl data-k="'+esc(x.k)+'" data-name="'+esc(name)+'" data-mime="'+esc(x.mime||'')+'">📎 '+esc(name)+'</a> <span class=dim>'+esc(x.mime||'')+' · '+fmtSz(sz)+'</span>'}
+function imgTag(src,p){if(typeof src!=='string')return '';const mm=src.match(/^\\[media:(\\d+)\\]$/);
+  if(mm){const x=MEDIA[mm[1]];if(x&&x.mime&&!/^image\\//.test(x.mime))return fileLink(mm[1],p);return x?'<img class=pic data-k="'+x.k+'" alt="图片加载中">':'<span class=dim>[图片 '+mm[1]+'，未保存]</span>'}
   return '<img class=pic loading=lazy src="'+esc(src)+'">'}
 function partHTML(p){
   if(typeof p==='string')return esc(p);if(!p||typeof p!=='object')return esc(JSON.stringify(p));
   const t=p.type;
   if(typeof p.text==='string'&&(!t||/text/.test(t)))return esc(p.text);
   const src=(typeof p.image_url==='string'?p.image_url:p.image_url?.url)||(p.source?.type==='base64'?(String(p.source.data).startsWith('[media:')?p.source.data:'data:'+p.source.media_type+';base64,'+p.source.data):p.source?.url)||(p.inlineData?(String(p.inlineData.data).startsWith('[media:')?p.inlineData.data:'data:'+p.inlineData.mimeType+';base64,'+p.inlineData.data):null)||p.fileData?.fileUri;
-  if(src&&(t===undefined||/image/.test(t)||p.inlineData||p.fileData))return imgTag(src);
+  if(src&&(t===undefined||/image/.test(t)||p.inlineData||p.fileData))return imgTag(src,p);
   if(t==='tool_result'||t==='function_call_output')return block('tool result',contentHTML(p.content??p.output),'tool',true);
   if(t==='tool_use')return block('tool call · '+(p.name||''),'<pre>'+esc(JSON.stringify(p.input,null,1))+'</pre>','function_call',true);
   if(t==='thinking'&&p.thinking)return block('thinking',esc(p.thinking),'thinking',true);
+  const ms=[...JSON.stringify(p).matchAll(/\\[media:(\\d+)\\]/g)];if(ms.length)return ms.map(x=>fileLink(x[1],p)).join('<br>');
   return '<pre>'+esc(JSON.stringify(p,null,1))+'</pre>';
 }
 function contentHTML(c){if(c==null)return '';if(typeof c==='string')return esc(c);if(Array.isArray(c))return c.map(partHTML).join('\\n');return partHTML(c)}
@@ -305,7 +386,7 @@ async function showConv(conv,pick){
   h+='<div class=bar><button id=exj>导出 JSON</button><button id=exm>导出 Markdown</button><button id=exc>导出整个对话</button><button id=fold>全部折叠</button><button id=unfold>全部展开</button></div>';
   if(!rec){m.innerHTML=h+'<p>记录已被清理</p>';bind();return}
   if(rec._raw!==undefined){m.innerHTML=h+'<p class=dim>记录被截断，显示原文</p><pre>'+esc(rec._raw.slice(0,400000))+'</pre>';bind();return}
-  const meta=rec.meta||{},u=meta.usage||{};MEDIA={};for(const x of rec.media||[])MEDIA[x.index]=x.k;
+  const meta=rec.meta||{},u=meta.usage||{};MEDIA={};for(const x of rec.media||[])MEDIA[x.index]={k:x.k,mime:x.mime};
   h+='<h3>'+esc(meta.title||meta.model)+'</h3><p class=dim>'+esc(meta.model)+' · '+esc(id)+' · '+fmtTs(meta.startedAt)+' · '+esc(meta.token?.name)+' · 渠道 '+esc(meta.channel?.id)+' · '+(u.promptTokens??'-')+' / '+(u.completionTokens??'-')+' tok · $'+(meta.cost?.usd??'-')+' · 首字 '+((meta.firstResponseMs||0)/1000).toFixed(1)+'s · 总 '+((meta.durationMs||0)/1000).toFixed(1)+'s'+(rec._truncated?' · <b>已截断</b>':'')+'</p>';
   if(rec.error)h+='<pre class=err>'+esc(JSON.stringify(rec.error,null,1))+'</pre>';
   h+='<h4>请求</h4>'+requestHTML(rec.request);
@@ -330,7 +411,8 @@ $('#exl').onclick=async()=>{if(!LIST.length)return alert('列表为空');if(!con
   const all=[];$('#exl').disabled=true;for(let i=0;i<LIST.length;i++){$('#exl').textContent='导出中 '+(i+1)+'/'+LIST.length;all.push(await getRec(LIST[i].last))}
   $('#exl').disabled=false;$('#exl').textContent='导出本页';download('对话记录-'+new Date().toISOString().slice(0,10)+'.json',JSON.stringify(all,null,1))};
 function route(){const h=location.hash.slice(1);if(h.startsWith('c/')){const [_,c,id]=h.split('/');showConv(c,id)}else if(/^\\d{8}-\\d{6}-/.test(h)){showConv(h)}else list()}
-$('#go').onclick=()=>{PAGE=1;if(location.hash)location.hash='';else list()};document.addEventListener('click',e=>{const r=e.target.closest('.msg>.role');if(r)r.parentElement.classList.toggle('fold')});onhashchange=route;route();stats();
+$('#go').onclick=()=>{PAGE=1;if(location.hash)location.hash='';else list()};document.addEventListener('click',e=>{const r=e.target.closest('.msg>.role');if(r)r.parentElement.classList.toggle('fold')});
+document.addEventListener('click',async e=>{const a=e.target.closest('a.dl');if(!a)return;e.preventDefault();const t=a.textContent;a.textContent='下载中…';try{const r=await fetch('/api/img/'+a.dataset.k);if(!r.ok)throw 0;const blob=await (await fetch(await r.text())).blob();const u=URL.createObjectURL(blob);const x=document.createElement('a');x.href=u;x.download=a.dataset.name;x.click();setTimeout(()=>URL.revokeObjectURL(u),10000);a.textContent=t}catch(err){a.textContent=t+'（已被清理）'}});onhashchange=route;route();stats();
 </script>
 `;
 
@@ -403,6 +485,7 @@ export default {
     if (url.pathname === "/health") return json({ ok: true, shards: shards(env).length });
     if (url.pathname === "/ingest" && req.method === "POST") return ingest(req, env);
     if (url.pathname === "/img" && req.method === "POST") return putImage(req, env);
+    if (url.pathname === "/file" && req.method === "POST") { try { return await putFile(req, env, url); } catch (e) { return json({ error: String(e && e.message || e) }, 500); } }
     if (url.pathname === "/setup" && req.method === "POST") {
       if (!eq(req.headers.get("Authorization") || "", "Bearer " + env.INGEST_TOKEN)) return json({ error: "unauthorized" }, 401);
       for (const db of shards(env)) await ensure(db);
