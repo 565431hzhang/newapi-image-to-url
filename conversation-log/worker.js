@@ -136,7 +136,13 @@ async function putFile(req, env, url) {
   const k = url.searchParams.get("k") || "";
   if (!/^b\d{1,10}$/.test(k) || !req.body) return json({ error: "bad file" }, 400);
   const list = shards(env);
-  const db = list[Math.min(parseInt(await getKV(env, "cur", "0"), 10) || 0, list.length - 1)];
+  let idx = Math.min(parseInt(await getKV(env, "cur", "0"), 10) || 0, list.length - 1);
+  // A shard must stay under D1's 500 MB, so a file that would not fit moves
+  // writing to the next shard first.
+  const need = parseInt(req.headers.get("Content-Length") || "0", 10) || 45 * 1024 * 1024;
+  const probe = await list[idx].prepare("SELECT 1").run();
+  if (list.length > 1 && probe.meta && probe.meta.size_after && probe.meta.size_after + need > SHARD_LIMIT) { await rotate(env, list, idx); idx = (idx + 1) % list.length; }
+  const db = list[idx];
   const ts = Date.now();
   const reader = req.body.getReader();
   let head = new Uint8Array(0), mime = null;
@@ -263,7 +269,7 @@ main{padding:12px 14px;max-width:1000px;margin:auto}
 .row{padding:10px 12px;border:1px solid var(--line);border-radius:10px;margin:8px 0;cursor:pointer}.row:hover{background:var(--card)}
 .dim{color:var(--dim);font-size:13px}.err{color:#ff6b6b}
 .msg{border-left:3px solid #445;padding:6px 10px;margin:10px 0;white-space:pre-wrap;word-break:break-word}
-.role{font-size:12px;color:var(--dim);text-transform:uppercase;cursor:pointer;user-select:none;-webkit-user-select:none}.tg{font-size:10px;margin-left:5px;display:inline-block;transition:transform .15s}.msg.fold>.role .tg{transform:rotate(-90deg)}.msg.fold>.body{display:none}
+.role{font-size:12px;color:var(--dim);text-transform:uppercase;cursor:pointer;user-select:none;-webkit-user-select:none}.tg{width:12px;height:12px;margin-left:6px;vertical-align:-1px;display:inline-block;transition:transform .15s}.msg.fold>.role .tg{transform:rotate(180deg)}.msg.fold>.body{display:none}
 .user{border-color:#4f8cff}.assistant,.model{border-color:#3ecf8e}.system,.developer{border-color:#f5a524}.tool,.function_call_output{border-color:#b07cff}.reasoning,.thinking{border-color:#6b7280}.function_call{border-color:#e879f9}
 img.pic{max-width:100%;max-height:420px;border-radius:6px;display:block;margin:6px 0;cursor:zoom-in}
 pre{white-space:pre-wrap;word-break:break-word;background:var(--card);padding:8px;border-radius:8px;font-size:12px;margin:4px 0}
@@ -272,16 +278,17 @@ a{color:#7aa7ff}.bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;marg
 .turns{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}.turn{padding:4px 8px;border:1px solid var(--line);border-radius:8px;font-size:13px;cursor:pointer}.turn.on{border-color:var(--acc);background:#18224a}
 #zoom{position:fixed;inset:0;background:#000d;display:none;align-items:center;justify-content:center;z-index:9}#zoom img{max-width:96vw;max-height:96vh}
 .pager{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:8px 0}.pager button[disabled]{opacity:.4}
+.fp{max-width:1000px;margin:10px auto;padding:10px 14px;border:1px solid var(--line);border-radius:10px;background:#0f1428}.fp label{margin-right:12px;white-space:nowrap;display:inline-block;margin-bottom:4px}.fp .del{background:#5a1a1a;border-color:#a33}
 </style>
-<header><b>对话记录</b><input id=q placeholder="令牌/模型/内容/记录号" size=16><input id=d type=date><button id=go>查询</button><button id=exl title="导出本页对话">导出本页</button>
+<header><b>对话记录</b><input id=q placeholder="令牌/模型/内容/记录号" size=16><input id=d type=date><button id=go>查询</button><button id=exl title="导出本页对话">导出本页</button><button id=fm>文件管理</button>
 <div class=ring id=ring title=""><svg viewBox="0 0 36 36"><circle cx=18 cy=18 r=15.9 fill=none stroke="#232a45" stroke-width=4 /><circle id=arc cx=18 cy=18 r=15.9 fill=none stroke="#4f8cff" stroke-width=4 stroke-dasharray="0 100" transform="rotate(-90 18 18)" stroke-linecap=round /></svg><div><div id=pct style="font-weight:600">-</div><div class=dim id=cap></div></div></div></header>
-<main id=m></main><div id=zoom onclick="this.style.display='none'"><img></div>
+<div id=fp class=fp style="display:none"></div><main id=m></main><div id=zoom onclick="this.style.display='none'"><img></div>
 <script>
 const $=s=>document.querySelector(s),m=$('#m');
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const fmtTs=t=>new Date(t).toLocaleString('zh-CN',{hour12:false});
 const fmtB=b=>b>=1073741824?(b/1073741824).toFixed(2)+' GB':b>=1048576?(b/1048576).toFixed(1)+' MB':(b/1024).toFixed(0)+' KB';
-async function api(p){const r=await fetch(p);if(r.status==401){location='/login';throw 0}return r}
+async function api(p,o){const r=await fetch(p,o);if(r.status==401){location='/login';throw 0}return r}
 function download(name,text,type){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text],{type:type||'application/json'}));a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000)}
 async function stats(){try{const s=await (await api('/api/stats')).json();const p=s.cap?Math.min(100,s.used/s.cap*100):0;
  $('#arc').setAttribute('stroke-dasharray',p.toFixed(1)+' '+(100-p).toFixed(1));$('#arc').setAttribute('stroke',p>90?'#ff6b6b':p>70?'#f5a524':'#4f8cff');
@@ -411,6 +418,24 @@ $('#exl').onclick=async()=>{if(!LIST.length)return alert('列表为空');if(!con
   const all=[];$('#exl').disabled=true;for(let i=0;i<LIST.length;i++){$('#exl').textContent='导出中 '+(i+1)+'/'+LIST.length;all.push(await getRec(LIST[i].last))}
   $('#exl').disabled=false;$('#exl').textContent='导出本页';download('对话记录-'+new Date().toISOString().slice(0,10)+'.json',JSON.stringify(all,null,1))};
 function route(){const h=location.hash.slice(1);if(h.startsWith('c/')){const [_,c,id]=h.split('/');showConv(c,id)}else if(/^\\d{8}-\\d{6}-/.test(h)){showConv(h)}else list()}
+
+let FILES=[];
+const fmtSz2=b=>b>=1048576?(b/1048576).toFixed(1)+' MB':(b/1024).toFixed(0)+' KB';
+async function filePanel(){const fp=$('#fp');if(fp.style.display!=='none'){fp.style.display='none';return}
+  fp.style.display='block';fp.innerHTML='<span class=dim>加载中…</span>';
+  FILES=(await (await api('/api/files')).json()).files;
+  if(!FILES.length){fp.innerHTML='<b>文件管理</b> <span class=dim>没有已保存的文件</span>';return}
+  const types={};for(const f of FILES){const t=f.mime||'未知';(types[t]=types[t]||{n:0,s:0}).n++;types[t].s+=f.stored}
+  const tot=FILES.reduce((a,f)=>a+f.stored,0);
+  fp.innerHTML='<b>文件管理</b> <span class=dim>共 '+FILES.length+' 个，占 '+fmtSz2(tot)+'</span><div style="margin:8px 0">大小：<select id=fsz><option value=0>全部大小</option><option value=1048576>大于 1MB</option><option value=5242880>大于 5MB</option><option value=10485760>大于 10MB</option><option value=20971520>大于 20MB</option></select></div><div>类型：'+Object.keys(types).sort().map(t=>'<label><input type=checkbox class=ft value="'+esc(t)+'" checked> '+esc(t)+' <span class=dim>('+types[t].n+'，'+fmtSz2(types[t].s)+')</span></label>').join('')+'</div><div style="margin-top:8px"><button id=fdel class=del>删除</button> <span id=fsum class=dim></span></div>';
+  const pick=()=>{const min=+$('#fsz').value;const ts=new Set([...document.querySelectorAll('.ft:checked')].map(x=>x.value));return FILES.filter(f=>f.bytes>min&&ts.has(f.mime||'未知'))};
+  const upd=()=>{const p=pick();$('#fsum').textContent='将删除 '+p.length+' 个，释放约 '+fmtSz2(p.reduce((a,f)=>a+f.stored,0));$('#fdel').disabled=!p.length};
+  fp.onchange=upd;upd();
+  $('#fdel').onclick=async()=>{const p=pick();if(!p.length||!confirm('删除 '+p.length+' 个文件？对话记录保留，只是查看时不再显示这些图片/文件。'))return;
+    $('#fdel').disabled=true;$('#fdel').textContent='删除中…';
+    await api('/api/files/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({keys:p.map(f=>f.k)})});
+    fp.style.display='none';stats();filePanel()}}
+$('#fm').onclick=filePanel;
 $('#go').onclick=()=>{PAGE=1;if(location.hash)location.hash='';else list()};document.addEventListener('click',e=>{const r=e.target.closest('.msg>.role');if(r)r.parentElement.classList.toggle('fold')});
 document.addEventListener('click',async e=>{const a=e.target.closest('a.dl');if(!a)return;e.preventDefault();const t=a.textContent;a.textContent='下载中…';try{const r=await fetch('/api/img/'+a.dataset.k);if(!r.ok)throw 0;const blob=await (await fetch(await r.text())).blob();const u=URL.createObjectURL(blob);const x=document.createElement('a');x.href=u;x.download=a.dataset.name;x.click();setTimeout(()=>URL.revokeObjectURL(u),10000);a.textContent=t}catch(err){a.textContent=t+'（已被清理）'}});onhashchange=route;route();stats();
 </script>
@@ -479,6 +504,36 @@ async function apiRec(id, env) {
   return json({ body: rows.map((x) => x.body).join(""), truncated: rows.length < rows[0].parts || rows[0].part !== 0 });
 }
 
+// Saved files (images and other files) for the viewer's delete panel.
+async function apiFiles(env) {
+  const res = await Promise.all(shards(env).map((db) => db.batch([
+    db.prepare("SELECT k, MAX(mime) AS mime, SUM(size) AS s, MIN(ts) AS t FROM blob GROUP BY k"),
+    db.prepare("SELECT k, substr(data, 6, instr(substr(data, 1, 120), ';') - 6) AS mime, size AS s, ts AS t FROM img"),
+  ]).catch(() => [{ results: [] }, { results: [] }])));
+  const map = new Map();
+  for (const pair of res) for (const r of pair) for (const x of r.results || []) {
+    const bytes = parseInt(String(x.k).slice(1), 10) || 0;
+    const o = map.get(x.k) || { k: x.k, mime: x.mime || "", bytes: bytes, stored: 0, t: x.t };
+    o.stored += x.s || 0;
+    map.set(x.k, o);
+  }
+  return json({ files: Array.from(map.values()) });
+}
+
+async function deleteFiles(req, env) {
+  let keys = [];
+  try { keys = (await req.json()).keys || []; } catch (e) {}
+  keys = keys.filter((k) => typeof k === "string" && /^b\d{1,10}$/.test(k));
+  for (let i = 0; i < keys.length; i += 50) {
+    const part = keys.slice(i, i + 50), q = part.map(() => "?").join(",");
+    await Promise.all(shards(env).map((db) => db.batch([
+      db.prepare("DELETE FROM blob WHERE k IN (" + q + ")").bind(...part),
+      db.prepare("DELETE FROM img WHERE k IN (" + q + ")").bind(...part),
+    ])));
+  }
+  return json({ ok: true, deleted: keys.length });
+}
+
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
@@ -508,6 +563,8 @@ export default {
     if (url.pathname.startsWith("/api/conv/")) return apiConv(decodeURIComponent(url.pathname.slice(10)), env);
     if (url.pathname.startsWith("/api/img/")) return getImage(url.pathname.slice(9), env);
     if (url.pathname === "/api/stats") return apiStats(env);
+    if (url.pathname === "/api/files") return apiFiles(env);
+    if (url.pathname === "/api/files/delete" && req.method === "POST") return deleteFiles(req, env);
     if (url.pathname === "/api/cleanup" && req.method === "POST") { await cleanup(env); return json({ ok: true, last: await getKV(env, "last_cleanup", "") }); }
     return new Response("not found", { status: 404 });
   },
