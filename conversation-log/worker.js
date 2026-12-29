@@ -17,6 +17,7 @@ const MIGRATE = [
   "ALTER TABLE rec ADD COLUMN hall TEXT",
   "CREATE INDEX IF NOT EXISTS rec_hall ON rec (hall)",
   "CREATE INDEX IF NOT EXISTS rec_conv ON rec (conv, ts)",
+  "ALTER TABLE rec ADD COLUMN client TEXT",
 ];
 
 function shards(env) {
@@ -57,6 +58,36 @@ function json(v, status = 200) {
   return new Response(JSON.stringify(v), { status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
 }
 
+// The client app, read from the request's own system prompt or instructions.
+const CLIENTS = [
+  ["Claude Code", /You are Claude Code|Anthropic's official CLI for Claude|Claude Agent SDK/],
+  ["Antigravity", /You are Antigravity|Antigravity, a powerful agentic/],
+  ["Codex", /You are Codex|Codex CLI/],
+  ["Gemini CLI", /Gemini CLI|interactive CLI agent specializing in software engineering/],
+  ["Claude Desktop", /Claude Desktop|Claude for Desktop/],
+  ["Cherry Studio Mobile", /Cherry Studio Mobile/],
+  ["Cherry Studio", /Cherry ?Studio/],
+  ["Cline", /You are Cline\b/],
+  ["Roo Code", /You are Roo\b/],
+  ["Kilo Code", /You are Kilo Code/],
+  ["OpenCode", /You are opencode|You are OpenCode/],
+  ["Cursor", /operating in Cursor|in the Cursor IDE/],
+  ["GitHub Copilot", /GitHub Copilot/],
+  ["Kiro", /You are Kiro\b/],
+  ["Qwen Code", /Qwen Code/],
+  ["iFlow CLI", /iFlow CLI/],
+  ["LobeChat", /LobeChat|LobeHub/],
+  ["Chatbox", /Chatbox/],
+  ["NextChat", /NextChat|ChatGPT Next Web/],
+];
+function detectClient(body) {
+  const at = body.indexOf('"request":');
+  if (at < 0) return null;
+  const seg = body.slice(at, at + 300000);
+  for (const [name, re] of CLIENTS) if (re.test(seg)) return name;
+  return null;
+}
+
 async function ingest(req, env) {
   const auth = req.headers.get("Authorization") || "";
   if (!eq(auth, "Bearer " + env.INGEST_TOKEN)) return json({ error: "unauthorized" }, 401);
@@ -65,7 +96,7 @@ async function ingest(req, env) {
   const parts = parseInt(req.headers.get("X-Parts") || "1", 10);
   if (!/^\d{8}-\d{6}-[0-9a-f]{8,32}$/.test(id) || !(part >= 0 && part < 8) || !(parts >= 1 && parts <= 8)) return json({ error: "bad id" }, 400);
   const body = await req.text();
-  let meta = null, ts = Date.now(), token = "", model = "", conv = null, hall = null;
+  let meta = null, ts = Date.now(), token = "", model = "", conv = null, hall = null, client = null;
   if (part === 0) {
     try {
       meta = decodeURIComponent(req.headers.get("X-Meta") || "{}");
@@ -76,6 +107,7 @@ async function ingest(req, env) {
       hall = m.hall || null;
       conv = await findConv(env, Array.isArray(m.prev) ? m.prev.slice(0, 8) : [], hall) || id;
     } catch (e) { meta = meta || "{}"; conv = id; }
+    client = detectClient(body);
     const days = parseInt(req.headers.get("X-Keep-Days") || "14", 10);
     const mb = parseInt(req.headers.get("X-Max-MB") || "1024", 10);
     if (DAY_OPTS.includes(days) && MB_OPTS.includes(mb)) {
@@ -89,8 +121,8 @@ async function ingest(req, env) {
   const list = shards(env);
   let idx = Math.min(parseInt(await getKV(env, "cur", "0"), 10) || 0, list.length - 1);
   const db = list[idx];
-  const r = await db.prepare("INSERT OR REPLACE INTO rec (id,part,parts,ts,token,model,meta,body,size,conv,hall) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
-    .bind(id, part, parts, ts, token, model, meta, body, new TextEncoder().encode(body).length + (meta ? meta.length : 0), conv, hall).run();
+  const r = await db.prepare("INSERT OR REPLACE INTO rec (id,part,parts,ts,token,model,meta,body,size,conv,hall,client) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
+    .bind(id, part, parts, ts, token, model, meta, body, new TextEncoder().encode(body).length + (meta ? meta.length : 0), conv, hall, client).run();
   const sizeAfter = r.meta && r.meta.size_after;
   if (sizeAfter && sizeAfter > SHARD_LIMIT && list.length > 1) await rotate(env, list, idx);
   return json({ ok: true, shard: idx });
@@ -306,7 +338,7 @@ async function list(){
   m.innerHTML=j.total?'<p class=dim>共 '+j.total+' 个对话 · 设置在下一次请求时同步</p>':'<p class=dim>没有记录</p>';
   if(j.total)m.appendChild(pager(j));
   for(const c of LIST){const e=document.createElement('div');e.className='row';
-    e.innerHTML='<div><b>'+esc(c.title||'(无文字)')+'</b></div><div class=dim>'+esc(c.model)+' · '+esc(c.token)+' · '+c.turns+' 轮'+(c.errors?' · <span class=err>'+c.errors+' 失败</span>':'')+' · '+c.tokens.toLocaleString()+' tok · $'+c.usd.toFixed(4)+'</div><div class=dim>'+fmtTs(c.first)+(c.turns>1?' → '+fmtTs(c.ts):'')+(c.turns>1&&c.lastQ&&c.lastQ!==c.title?' · 最后：'+esc(c.lastQ):'')+'</div>';
+    e.innerHTML='<div><b>'+esc(c.title||'(无文字)')+'</b></div><div class=dim>'+esc(c.model)+' · '+(c.client?esc(c.client)+' · ':'')+esc(c.token)+' · '+c.turns+' 轮'+(c.errors?' · <span class=err>'+c.errors+' 失败</span>':'')+' · '+c.tokens.toLocaleString()+' tok · $'+c.usd.toFixed(4)+'</div><div class=dim>'+fmtTs(c.first)+(c.turns>1?' → '+fmtTs(c.ts):'')+(c.turns>1&&c.lastQ&&c.lastQ!==c.title?' · 最后：'+esc(c.lastQ):'')+'</div>';
     e.onclick=()=>{location.hash='c/'+c.conv};m.appendChild(e)}
   if(j.pages>1)m.appendChild(pager(j));
 }
@@ -463,7 +495,7 @@ async function apiList(url, env) {
   const convs = new Map();
   for (const k of pk) convs.set(k, null);
   if (pk.length) {
-    const sql = "SELECT id, ts, token, model, meta, conv FROM rec WHERE " + where + " AND COALESCE(conv, id) IN (" + pk.map(() => "?").join(",") + ") ORDER BY ts DESC";
+    const sql = "SELECT id, ts, token, model, meta, conv, client FROM rec WHERE " + where + " AND COALESCE(conv, id) IN (" + pk.map(() => "?").join(",") + ") ORDER BY ts DESC";
     const res = await Promise.all(list.map((db) => db.prepare(sql).bind(...args, ...pk).all().catch(() => ({ results: [] }))));
     const rows = res.flatMap((r) => r.results).sort((a, b) => b.ts - a.ts);
     for (const r of rows) {
@@ -471,7 +503,7 @@ async function apiList(url, env) {
       try { m = JSON.parse(r.meta); } catch (e) {}
       const key = r.conv || r.id;
       let c = convs.get(key);
-      if (!c) { c = { conv: key, last: r.id, ts: r.ts, first: r.ts, token: r.token, model: r.model, title: m.title || m.last || "", lastQ: m.last || "", turns: 0, usd: 0, tokens: 0, errors: 0 }; convs.set(key, c); }
+      if (!c) { c = { conv: key, last: r.id, ts: r.ts, first: r.ts, token: r.token, model: r.model, client: r.client || "", title: m.title || m.last || "", lastQ: m.last || "", turns: 0, usd: 0, tokens: 0, errors: 0 }; convs.set(key, c); }
       c.turns++;
       c.first = r.ts;
       c.usd += (m.cost && Number(m.cost.usd)) || 0;
@@ -543,8 +575,13 @@ export default {
     if (url.pathname === "/file" && req.method === "POST") { try { return await putFile(req, env, url); } catch (e) { return json({ error: String(e && e.message || e) }, 500); } }
     if (url.pathname === "/setup" && req.method === "POST") {
       if (!eq(req.headers.get("Authorization") || "", "Bearer " + env.INGEST_TOKEN)) return json({ error: "unauthorized" }, 401);
-      for (const db of shards(env)) await ensure(db);
-      return json({ ok: true });
+      let filled = 0;
+      for (const db of shards(env)) {
+        await ensure(db);
+        const rows = await db.prepare("SELECT id, body FROM rec WHERE part=0 AND client IS NULL LIMIT 100").all();
+        for (const r of rows.results) { const c = detectClient(r.body || ""); if (c) { await db.prepare("UPDATE rec SET client=? WHERE id=?").bind(c, r.id).run(); filled++; } }
+      }
+      return json({ ok: true, filled: filled });
     }
     if (url.pathname === "/login") {
       if (req.method === "POST") {
