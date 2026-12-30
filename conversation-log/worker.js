@@ -18,7 +18,19 @@ const MIGRATE = [
   "CREATE INDEX IF NOT EXISTS rec_hall ON rec (hall)",
   "CREATE INDEX IF NOT EXISTS rec_conv ON rec (conv, ts)",
   "ALTER TABLE rec ADD COLUMN client TEXT",
+  "ALTER TABLE rec ADD COLUMN ckey TEXT",
+  "CREATE INDEX IF NOT EXISTS rec_ckey ON rec (ckey, ts)",
 ];
+const RETRY_MS = 15 * 60 * 1000; // the same history again counts as a retry only this soon
+
+// The session key a client puts in its request: prompt_cache_key (Codex,
+// Claude Code through OpenAI format, Cherry...) or the session in Anthropic's
+// metadata.user_id. Every request of one session carries the same one.
+function cacheKey(body) {
+  let m = body.match(/"prompt_cache_key"\s*:\s*"([^"\\]{6,200})"/);
+  if (!m) m = body.match(/"user_id"\s*:\s*"[^"]*?session_([0-9a-f-]{16,64})/);
+  return m ? m[1] : null;
+}
 
 function shards(env) {
   const list = [];
@@ -60,7 +72,7 @@ function json(v, status = 200) {
 
 // The client app, read from the request's own system prompt or instructions.
 const CLIENTS = [
-  ["Claude Code", /You are Claude Code|Anthropic's official CLI for Claude|Claude Agent SDK/],
+  ["Claude Code", /security monitor for autonomous AI coding agents|You are Claude Code|Anthropic's official CLI for Claude|Claude Agent SDK/],
   ["Antigravity", /You are Antigravity|Antigravity, a powerful agentic/],
   ["Codex", /You are Codex|Codex CLI/],
   ["Gemini CLI", /Gemini CLI|interactive CLI agent specializing in software engineering/],
@@ -96,7 +108,7 @@ async function ingest(req, env) {
   const parts = parseInt(req.headers.get("X-Parts") || "1", 10);
   if (!/^\d{8}-\d{6}-[0-9a-f]{8,32}$/.test(id) || !(part >= 0 && part < 8) || !(parts >= 1 && parts <= 8)) return json({ error: "bad id" }, 400);
   const body = await req.text();
-  let meta = null, ts = Date.now(), token = "", model = "", conv = null, hall = null, client = null;
+  let meta = null, ts = Date.now(), token = "", model = "", conv = null, hall = null, client = null, ckey = null;
   if (part === 0) {
     try {
       meta = decodeURIComponent(req.headers.get("X-Meta") || "{}");
@@ -105,7 +117,9 @@ async function ingest(req, env) {
       token = (m.token && m.token.name) || "";
       model = m.model || "";
       hall = m.hall || null;
-      conv = await findConv(env, Array.isArray(m.prev) ? m.prev.slice(0, 8) : [], hall) || id;
+      ckey = cacheKey(body);
+      if (ckey) ckey = token + "|" + ckey;
+      conv = await findConv(env, Array.isArray(m.prev) ? m.prev.slice(0, 8) : [], hall, ckey, ts) || id;
     } catch (e) { meta = meta || "{}"; conv = id; }
     client = detectClient(body);
     const days = parseInt(req.headers.get("X-Keep-Days") || "14", 10);
@@ -121,24 +135,88 @@ async function ingest(req, env) {
   const list = shards(env);
   let idx = Math.min(parseInt(await getKV(env, "cur", "0"), 10) || 0, list.length - 1);
   const db = list[idx];
-  const r = await db.prepare("INSERT OR REPLACE INTO rec (id,part,parts,ts,token,model,meta,body,size,conv,hall,client) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
-    .bind(id, part, parts, ts, token, model, meta, body, new TextEncoder().encode(body).length + (meta ? meta.length : 0), conv, hall, client).run();
+  const r = await db.prepare("INSERT OR REPLACE INTO rec (id,part,parts,ts,token,model,meta,body,size,conv,hall,client,ckey) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)")
+    .bind(id, part, parts, ts, token, model, meta, body, new TextEncoder().encode(body).length + (meta ? meta.length : 0), conv, hall, client, ckey).run();
+  // A long request's key can sit past the first part: join its session now.
+  if (part > 0) await lateKey(env, id, body).catch(() => {});
   const sizeAfter = r.meta && r.meta.size_after;
   if (sizeAfter && sizeAfter > SHARD_LIMIT && list.length > 1) await rotate(env, list, idx);
   return json({ ok: true, shard: idx });
 }
 
-// The conversation of the newest earlier record whose whole history is a
-// prefix of this one (prev), or that had this exact history (a retry).
-async function findConv(env, prev, hall) {
+// The conversation of a request: the session its client named (ckey), else
+// the newest earlier record whose whole history is a prefix of this one
+// (prev), else one with this exact history sent just before (a retry).
+async function findConv(env, prev, hall, ckey, ts) {
+  const best = async (sql, binds) => {
+    const res = await Promise.all(shards(env).map((db) => db.prepare(sql).bind(...binds).first().catch(() => null)));
+    let b = null;
+    for (const r of res) if (r && (!b || r.ts > b.ts)) b = r;
+    return b ? b.conv : null;
+  };
+  if (ckey) {
+    const c = await best("SELECT conv, ts FROM rec WHERE part=0 AND ckey=? AND conv IS NOT NULL ORDER BY ts DESC LIMIT 1", [ckey]);
+    if (c) return c;
+  }
   const keys = prev.filter((x) => typeof x === "string" && /^[0-9a-f]{8,64}$/.test(x));
-  if (hall && /^[0-9a-f]{8,64}$/.test(hall)) keys.push(hall);
-  if (!keys.length) return null;
-  const sql = "SELECT conv, ts FROM rec WHERE part=0 AND hall IN (" + keys.map(() => "?").join(",") + ") AND conv IS NOT NULL ORDER BY ts DESC LIMIT 1";
-  const res = await Promise.all(shards(env).map((db) => db.prepare(sql).bind(...keys).first().catch(() => null)));
-  let best = null;
-  for (const r of res) if (r && (!best || r.ts > best.ts)) best = r;
-  return best ? best.conv : null;
+  if (keys.length) {
+    const c = await best("SELECT conv, ts FROM rec WHERE part=0 AND hall IN (" + keys.map(() => "?").join(",") + ") AND conv IS NOT NULL ORDER BY ts DESC LIMIT 1", keys);
+    if (c) return c;
+  }
+  if (hall && /^[0-9a-f]{8,64}$/.test(hall)) {
+    const c = await best("SELECT conv, ts FROM rec WHERE part=0 AND hall=? AND ts>=? AND conv IS NOT NULL ORDER BY ts DESC LIMIT 1", [hall, (ts || Date.now()) - RETRY_MS]);
+    if (c) return c;
+  }
+  return null;
+}
+
+async function lateKey(env, id, body) {
+  const k = cacheKey(body);
+  if (!k) return;
+  for (const db of shards(env)) {
+    const r = await db.prepare("SELECT token, ts, ckey, conv FROM rec WHERE id=? AND part=0").bind(id).first().catch(() => null);
+    if (!r || r.ckey) continue;
+    const ckey = (r.token || "") + "|" + k;
+    const prevConv = await findConv(env, [], null, ckey, r.ts);
+    await Promise.all(shards(env).map((d) => d.prepare("UPDATE rec SET ckey=?" + (prevConv ? ", conv=?" : "") + " WHERE id=?").bind(...(prevConv ? [ckey, prevConv, id] : [ckey, id])).run().catch(() => null)));
+    return;
+  }
+}
+
+// Regroup every record under the rules above, oldest first.
+async function regroup(env) {
+  const all = [];
+  for (const db of shards(env)) {
+    const rows = await db.prepare(`SELECT id, part, ts, token, CASE WHEN part=0 THEN meta END AS meta, CASE WHEN instr(body, '"prompt_cache_key"') > 0 THEN substr(body, instr(body, '"prompt_cache_key"'), 300) WHEN instr(body, '"user_id"') > 0 THEN substr(body, instr(body, '"user_id"'), 300) ELSE '' END AS body FROM rec ORDER BY ts`).all();
+    for (const r of rows.results) all.push(r);
+  }
+  const recs = new Map();
+  for (const r of all) {
+    let e = recs.get(r.id);
+    if (!e) { e = { id: r.id, ts: r.ts, token: r.token || "", ckey: null, prev: [], hall: null }; recs.set(r.id, e); }
+    if (r.part === 0) {
+      e.ts = r.ts; e.token = r.token || "";
+      try { const m = JSON.parse(r.meta || "{}"); e.prev = Array.isArray(m.prev) ? m.prev : []; e.hall = m.hall || null; } catch (x) {}
+    }
+    if (!e.ckey) { const k = cacheKey(r.body || ""); if (k) e.ckey = e.token + "|" + k; }
+  }
+  const list = [...recs.values()].sort((a, b) => a.ts - b.ts);
+  const byKey = new Map(), byHall = new Map();
+  for (const e of list) {
+    let conv = null;
+    if (e.ckey && byKey.has(e.ckey)) conv = byKey.get(e.ckey);
+    if (!conv) for (const p of e.prev) if (byHall.has(p)) { conv = byHall.get(p).conv; break; }
+    if (!conv && e.hall && byHall.has(e.hall) && e.ts - byHall.get(e.hall).ts <= RETRY_MS) conv = byHall.get(e.hall).conv;
+    e.conv = conv || e.id;
+    if (e.ckey) byKey.set(e.ckey, e.conv);
+    if (e.hall) byHall.set(e.hall, { conv: e.conv, ts: e.ts });
+  }
+  let changed = 0;
+  for (const db of shards(env)) {
+    const stmts = list.map((e) => db.prepare("UPDATE rec SET conv=?, ckey=? WHERE id=?").bind(e.conv, e.ckey, e.id));
+    for (let i = 0; i < stmts.length; i += 50) { const rs = await db.batch(stmts.slice(i, i + 50)); for (const x of rs) changed += (x.meta && x.meta.changes) || 0; }
+  }
+  return { records: list.length, convs: new Set(list.map((e) => e.conv)).size, rowsUpdated: changed };
 }
 
 async function putImage(req, env) {
@@ -581,7 +659,12 @@ export default {
         const rows = await db.prepare("SELECT id, body FROM rec WHERE part=0 AND client IS NULL LIMIT 100").all();
         for (const r of rows.results) { const c = detectClient(r.body || ""); if (c) { await db.prepare("UPDATE rec SET client=? WHERE id=?").bind(c, r.id).run(); filled++; } }
       }
-      return json({ ok: true, filled: filled });
+      const rg = url.searchParams.get("regroup") ? await regroup(env) : null;
+      if (url.searchParams.get("reclient")) for (const db of shards(env)) {
+        const rows = await db.prepare("SELECT id, body FROM rec WHERE part=0 AND (client IS NULL OR client='Claude Desktop')").all();
+        for (const r of rows.results) { const c = detectClient(r.body || ""); if (c) { await db.prepare("UPDATE rec SET client=? WHERE id=?").bind(c, r.id).run(); filled++; } }
+      }
+      return json({ ok: true, filled: filled, regroup: rg });
     }
     if (url.pathname === "/login") {
       if (req.method === "POST") {
