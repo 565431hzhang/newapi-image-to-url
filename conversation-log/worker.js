@@ -366,8 +366,8 @@ async function cleanup(env) {
 }
 
 const LOGIN = `<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><title>convlog</title>
-<style>body{font:16px system-ui;background:#0b1020;color:#e8ecf5;display:flex;min-height:90vh;align-items:center;justify-content:center}form{display:flex;gap:8px}input,button{font:inherit;padding:10px;border-radius:8px;border:1px solid #334;background:#141a30;color:inherit}</style>
-<form method=post action=/login><input type=password name=p placeholder="查看密码" autofocus><button>进入</button></form>`;
+<style>body{font:16px system-ui;background:#0b1020;color:#e8ecf5;display:flex;min-height:90vh;align-items:center;justify-content:center}form{display:flex;flex-direction:column;gap:10px;width:260px}input,button{font:inherit;padding:10px;border-radius:8px;border:1px solid #334;background:#141a30;color:inherit}</style>
+<form method=post action=/login><input name=u placeholder="用户名" autocomplete=username autocapitalize=off autocorrect=off autofocus><input type=password name=p placeholder="密码" autocomplete=current-password><button>登录</button></form>`;
 
 const APP = `<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><title>对话记录</title>
 <style>
@@ -668,8 +668,10 @@ export default {
     }
     if (url.pathname === "/login") {
       if (req.method === "POST") {
-        const p = (await req.formData()).get("p") || "";
-        if (!eq(String(p), env.VIEW_TOKEN)) return html(LOGIN, 401);
+        const f = await req.formData();
+        const u = String(f.get("u") || ""), p = String(f.get("p") || "");
+        const okU = eq(u, env.VIEW_USER || ""), okP = eq(p, env.VIEW_TOKEN);
+        if (!env.VIEW_USER || !okU || !okP) return html(LOGIN, 401);
         return new Response(null, { status: 302, headers: { Location: "/", "Set-Cookie": "cv=" + encodeURIComponent(env.VIEW_TOKEN) + "; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=2592000" } });
       }
       return html(LOGIN);
